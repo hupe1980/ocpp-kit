@@ -28,15 +28,9 @@ three roles, which would otherwise be three copies of the same state machine.
 across 58 actions (`cargo xtask schema-diff`). Sharing types between the versions would silently
 mis-validate 2.0.1.
 
-**`jiff` for time, an exact decimal for numbers.** The schemas say `"type": "number"`, and the
-obvious reading of that is `f64`. It is the wrong one. An OCPP number is a meter register, a
-charging limit or a price, and all three are decimal quantities: `2935.600` kWh states three
-decimals of resolution that an `f64` cannot hold, a session's energy is *defined* as a
-difference of two registers and `10.1 - 0.1` is not `10.0` in binary, and the 2.1 Tariff block
-is money. So `types::Decimal` is a mantissa and a scale — exact, `Copy`, `no_std`, and
-round-tripping the token the station sent. `cargo xtask no-floats` keeps `f32` and `f64` out of
-every public signature, and CI runs it, so the guarantee is checkable from outside rather than
-merely intended. See [messages](@/docs/messages.md).
+**Protocol types.** `types::DateTime` owns OCPP timestamp parsing and UTC serialization.
+Jiff handles time arithmetic internally. `types::Decimal` preserves the scale of meter
+readings, charging limits and prices. [Typed messages](@/docs/messages.md)
 
 **Validation separate from `serde`.** Running constraints inside `Deserialize` makes every
 failure an unstructured `serde` error. A second explicit pass is what makes the
@@ -65,7 +59,3 @@ dependency less.
 
 **A scenario file format.** With [`testkit::Sim`](@/docs/testing.md) a transcript is a handful
 of statements in a `#[test]` — no format to learn and no parser to maintain.
-
-**Feature flags for `chrono` / `time`, `rust_decimal`, `schemars` or `axum`.** Each is a
-permanent maintenance surface with no user asking for it. A feature flag is a promise; an unused
-one is a promise for nothing.

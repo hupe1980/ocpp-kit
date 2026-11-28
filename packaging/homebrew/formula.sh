@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Render the Homebrew formula for a release from its checksums.
 #
-#   packaging/homebrew/formula.sh 0.8.0 checksums.txt > Formula/ocpp-kit.rb
+#   packaging/homebrew/formula.sh "$VERSION" checksums.txt > Formula/ocpp-kit.rb
 set -euo pipefail
 version="${1:?usage: formula.sh <version> <checksums.txt>}"
 sums="${2:?usage: formula.sh <version> <checksums.txt>}"

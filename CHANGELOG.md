@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-11-28
+
+### Changed
+
+- **Breaking:** `DateTime` now uses Jiff 1 internally. Its public Jiff accessors
+  and `From` conversions have been removed. Replace `DateTime::from_timestamp(ts)` with
+  `DateTime::from_unix_nanos(ts.as_nanosecond())`, which returns `Option<DateTime>`.
+  Replace `dt.timestamp()` with `jiff::Timestamp::from_nanosecond(dt.as_unix_nanos())`
+  when a Jiff timestamp is needed.
+
 ## [0.8.0] — 2026-11-21
 
 A station that cannot connect says why, a CSMS pins each station's version, and passwords are
@@ -529,7 +539,8 @@ property tests over the engine, the ledger and the composite-schedule calculatio
 interop against an independent implementation; end-to-end tests over real sockets; four
 `cargo fuzz` targets; and `thumbv7em-none-eabihf` (`no_std`) and `wasm32` builds in CI.
 
-[Unreleased]: https://github.com/hupe1980/ocpp-kit/compare/v0.8.0...HEAD
+[Unreleased]: https://github.com/hupe1980/ocpp-kit/compare/v0.9.0...HEAD
+[0.9.0]: https://github.com/hupe1980/ocpp-kit/releases/tag/v0.9.0
 [0.8.0]: https://github.com/hupe1980/ocpp-kit/releases/tag/v0.8.0
 [0.7.0]: https://github.com/hupe1980/ocpp-kit/releases/tag/v0.7.0
 [0.6.0]: https://github.com/hupe1980/ocpp-kit/releases/tag/v0.6.0

@@ -16,11 +16,9 @@ use crate::validate::{Validate, ValidationPath, Violations};
 
 /// An OCPP `dateTime`: an instant, serialized as RFC 3339 with an explicit offset.
 ///
-/// Parsing accepts more than it emits, because the field is full of stations that omit the
-/// offset or use a space separator. Which of those are tolerated is decided by
-/// [`DecodeOptions::datetime`](crate::decode::DecodeOptions::datetime): the strict
-/// `Deserialize` impl below requires an offset, and the decoder repairs the input first when
-/// leniency is enabled. Serialization always emits UTC (`…Z`).
+/// Strict parsing requires a `T` separator and an explicit offset. Serialization emits UTC.
+/// [`DecodeOptions::datetime`](crate::decode::DecodeOptions::datetime) controls which
+/// timestamp repairs the decoder accepts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DateTime(jiff::Timestamp);
 
@@ -28,15 +26,27 @@ impl DateTime {
     /// The Unix epoch.
     pub const UNIX_EPOCH: Self = Self(jiff::Timestamp::UNIX_EPOCH);
 
+    /// Constructs an instant from signed nanoseconds since the Unix epoch.
+    /// Returns `None` if the count is outside the supported timestamp range.
     #[must_use]
-    /// Wraps a `jiff` timestamp.
-    pub const fn from_timestamp(timestamp: jiff::Timestamp) -> Self {
+    pub fn from_unix_nanos(nanos: i128) -> Option<Self> {
+        jiff::Timestamp::from_nanosecond(nanos)
+            .ok()
+            .map(Self::from_timestamp)
+    }
+
+    /// Returns the exact number of nanoseconds since the Unix epoch.
+    /// Instants before the epoch have negative values.
+    #[must_use]
+    pub fn as_unix_nanos(self) -> i128 {
+        self.0.as_nanosecond()
+    }
+
+    pub(crate) const fn from_timestamp(timestamp: jiff::Timestamp) -> Self {
         Self(timestamp)
     }
 
-    #[must_use]
-    /// The underlying `jiff` timestamp.
-    pub const fn timestamp(self) -> jiff::Timestamp {
+    pub(crate) const fn timestamp(self) -> jiff::Timestamp {
         self.0
     }
 
@@ -107,18 +117,6 @@ pub fn normalize_datetime(text: &str) -> String {
 impl fmt::Display for DateTime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
-    }
-}
-
-impl From<jiff::Timestamp> for DateTime {
-    fn from(value: jiff::Timestamp) -> Self {
-        Self(value)
-    }
-}
-
-impl From<DateTime> for jiff::Timestamp {
-    fn from(value: DateTime) -> Self {
-        value.0
     }
 }
 
@@ -723,6 +721,23 @@ impl IdGenerator for CounterIds {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unix_nanos_round_trip_through_wire_timestamps() {
+        for (nanos, wire) in [
+            (-1, "1969-12-31T23:59:59.999999999Z"),
+            (0, "1970-01-01T00:00:00Z"),
+            (1, "1970-01-01T00:00:00.000000001Z"),
+            (32_503_680_000_000_000_001, "3000-01-01T00:00:00.000000001Z"),
+        ] {
+            let instant = DateTime::from_unix_nanos(nanos).unwrap();
+            assert_eq!(instant.as_unix_nanos(), nanos);
+            assert_eq!(instant, DateTime::parse(wire).unwrap());
+            assert_eq!(serde_json::to_value(instant).unwrap(), wire);
+        }
+        assert_eq!(DateTime::from_unix_nanos(i128::MIN), None);
+        assert_eq!(DateTime::from_unix_nanos(i128::MAX), None);
+    }
 
     #[test]
     fn a_strict_date_time_needs_the_t_separator() {
