@@ -20,7 +20,7 @@ fuzz/
 ```
 
 Crashes are kept as regressions under `tests/data/fuzz-regressions/<target>/`. On stable Rust,
-`cargo test --test fuzz_regressions` runs every regression **and** every corpus file through a
+`cargo test --features tokio --test fuzz_regressions` runs every regression **and** every corpus file through a
 copy of the target's body, so a recorded crash fails the normal test suite until it is fixed.
 
 ## Running

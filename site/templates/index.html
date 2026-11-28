@@ -8,11 +8,10 @@
 <section class="hero">
   <div class="wrap">
     <p class="eyebrow">OCPP 1.6J · 2.0.1 · 2.1</p>
-    <h1>The Open Charge Point Protocol,<br>done properly in Rust.</h1>
+    <h1>Open Charge Point Protocol for Rust</h1>
     <p class="lede">
-      Typed messages for all 194 actions, a sans-I/O protocol engine, and production transports
-      for charging stations, CSMS backends and local controllers — with the version differences
-      modelled rather than averaged away.
+      Typed messages for all 194 actions, a sans-I/O protocol engine, and WebSocket transports
+      for charging stations, CSMS backends and local controllers.
     </p>
     <div class="cta">
       <a class="button primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
@@ -24,7 +23,7 @@
 </section>
 
 <section class="wrap band">
-  <h2>Five layers. You pay for what you use.</h2>
+  <h2>Protocol layers</h2>
   <div class="grid">
     <article class="card">
       <h3>Typed messages</h3>
@@ -76,7 +75,7 @@
 {{ section.content | safe }}
     </div>
     <div class="notes">
-      <h3>What happens without asking</h3>
+      <h3>Station behavior</h3>
       <ul>
         <li>The identity becomes the last path segment, as Part 4 §3.1 prescribes.</li>
         <li>Anything sent before the CSMS accepts the station is <em>queued</em> — B02.FR.02
@@ -84,7 +83,7 @@
         <li>Reconnects follow the back-off of Part 4 §5.4 and keep the queue, so a reconnect
         does not repeat <code>BootNotification</code>.</li>
         <li>Transaction messages are retried on the linear schedule §3.7.1 defines, in
-        chronological order, and queued durably while offline.</li>
+        chronological order. Configure <code>FileStore</code> to persist the offline queue.</li>
         <li>A station that cannot connect says why — a 401, a missing subprotocol, a TLS
         error — on its handle and on every failed attempt.</li>
       </ul>
@@ -93,58 +92,25 @@
 </section>
 
 <section class="wrap band">
-  <h2>Why another OCPP crate</h2>
+  <h2>Message handling</h2>
   <div class="grid">
     <article class="card">
-      <h3>Error codes are exact</h3>
-      <p>OCPP has five distinct codes for five kinds of bad payload, and answering with the
-      wrong one is a conformance failure. A missing member is an
-      <code>OccurrenceConstraintViolation</code>; a string where an integer belongs is a
-      <code>TypeConstraintViolation</code>; on 1.6 a format violation is spelled
-      <code>FormationViolation</code>.</p>
-    </article>
-    <article class="card">
-      <h3>Numbers are exact</h3>
-      <p>Every OCPP <code>number</code> is a decimal mantissa and scale, never an
-      <code>f64</code>. A meter reporting <code>2935.600</code> kWh claims three decimals of
-      resolution, and it goes back out as <code>2935.600</code>; a session’s energy is the
-      exact difference of two registers.</p>
+      <h3>Payloads</h3>
+      <p>Meter readings retain their decimal scale. Timestamps serialize in UTC and support
+      nanosecond precision.</p>
       <a href="{{ get_url(path='@/docs/messages.md') }}">Typed messages →</a>
     </article>
     <article class="card">
-      <h3>The billable value</h3>
-      <p>Under calibration law a customer may only be billed for the record the <em>meter</em>
-      signed — which 1.6 hides inside a string and whose public-key field the specification and
-      its own example message disagree about. Both shapes are read, and the record is carried
-      verbatim.</p>
-      <a href="{{ get_url(path='@/docs/metering.md') }}">Signed meter values →</a>
+      <h3>Field devices</h3>
+      <p>Strict decoding reports OCPP errors. Lenient decoding can repair missing timestamp
+      offsets and numeric strings, and reports each repair.</p>
+      <a href="{{ get_url(path='@/docs/interop.md') }}">Interoperability →</a>
     </article>
     <article class="card">
-      <h3>The types cannot drift</h3>
-      <p>Every action’s request and response is round-tripped through pseudo-random
-      schema-valid payloads and validated back against the official schema — over 9 000 round
-      trips per test run.</p>
-      <a href="{{ get_url(path='@/docs/testing.md') }}">How it is verified →</a>
-    </article>
-    <article class="card">
-      <h3>A vehicle to test against</h3>
-      <p>A simulated EV that reacts late, stops below 6 A and stalls on a phase switch, plugged
-      into a wallbox that speaks 1.6, 2.0.1 or 2.1 — a night of charging in milliseconds.</p>
-      <a href="{{ get_url(path='@/docs/testing.md') }}">The testkit →</a>
-    </article>
-    <article class="card">
-      <h3>Compression, because 2.1 requires it</h3>
-      <p>Part 4 §3.4 makes RFC 7692 mandatory for a CSMS. No general-purpose Rust WebSocket
-      crate implements it, so the frame layer is in this crate — checked against an
-      independent implementation and fuzzed.</p>
-      <a href="{{ get_url(path='@/docs/websocket.md') }}">The WebSocket layer →</a>
-    </article>
-    <article class="card">
-      <h3>Real hardware, not just the spec</h3>
-      <p>The strict default is what the schemas say. A lenient policy additionally accepts
-      offset-less timestamps, numeric strings and undefined enum values — via a repair loop
-      that only runs after a strict parse has failed, and reports every repair it made.</p>
-      <a href="{{ get_url(path='@/docs/interop.md') }}">Talking to real hardware →</a>
+      <h3>Testing</h3>
+      <p>Exercise a station or CSMS with loopback peers, or simulate a charging session
+      with a vehicle and wallbox on a virtual clock.</p>
+      <a href="{{ get_url(path='@/docs/testing.md') }}">Testkit →</a>
     </article>
   </div>
 </section>
@@ -152,7 +118,7 @@
 <section class="wrap band">
   <h2>Runs where the protocol runs</h2>
   <ul class="chips">
-    <li><code>no_std</code> + <code>alloc</code> for layers 0–4</li>
+    <li><code>no_std</code> + <code>alloc</code> for messages, framing, engine and domain blocks</li>
     <li>Tokio</li>
     <li>WebAssembly</li>
     <li><code>thumbv7em-none-eabihf</code>, checked in CI</li>
@@ -160,8 +126,7 @@
     <li>MIT or Apache-2.0</li>
   </ul>
   <p class="muted">
-    With default features there is no async runtime, no TLS and no domain logic in your binary —
-    just the types, the framing and the engine.
+    Enable <code>tokio</code> for WebSocket transport and <code>rustls</code> for TLS.
   </p>
 </section>
 {% endblock %}

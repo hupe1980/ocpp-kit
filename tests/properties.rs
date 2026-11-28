@@ -41,9 +41,7 @@ const CASES: u64 = 400;
 
 /// `at` advanced by `seconds`.
 fn plus(at: DateTime, seconds: i64) -> DateTime {
-    DateTime::from_timestamp(
-        jiff::Timestamp::from_second(at.timestamp().as_second() + seconds).unwrap(),
-    )
+    DateTime::from_unix_nanos(at.as_unix_nanos() + i128::from(seconds) * 1_000_000_000).unwrap()
 }
 
 /// xorshift64*, so a failing case reproduces from its seed alone.
@@ -317,8 +315,9 @@ fn the_ledger_reaches_the_same_state_whatever_order_events_arrive_in() {
                     "tx-1",
                     i32::try_from(seq).unwrap(),
                     kind,
-                    DateTime::from_timestamp(
-                        jiff::Timestamp::from_second(1_700_000_000 + seq as i64).unwrap(),
+                    plus(
+                        DateTime::UNIX_EPOCH,
+                        1_700_000_000 + i64::try_from(seq).unwrap(),
                     ),
                 )
                 // A register that a float would round: 0.001 Wh steps at three decimals.
