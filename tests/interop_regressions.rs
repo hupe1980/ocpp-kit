@@ -241,3 +241,61 @@ fn whole_float_repairs_are_reported_for_1_6() {
     assert_eq!(decoded.repairs[0].kind, RepairKind::WholeFloat);
     assert_eq!(decoded.repairs[0].kind.as_str(), "whole_float");
 }
+
+// ---------------------------------------------------------------------------
+// A member without a `type` (DataTransfer `data`): `null` is a value
+// ---------------------------------------------------------------------------
+
+/// Decodes `json` as `T` and encodes it again.
+fn round_trip<T>(json: &str) -> (T, String)
+where
+    T: serde::de::DeserializeOwned + serde::Serialize + ocpp_kit::validate::Validate,
+{
+    let value: T = decode(json, &DecodeOptions::strict()).unwrap_or_else(|e| panic!("{json}: {e}"));
+    let out = serde_json::to_string(&value).unwrap();
+    (value, out)
+}
+
+#[test]
+fn a_data_transfer_data_of_null_is_kept() {
+    // The 2.0.1 and 2.1 DataTransferRequest and DataTransferResponse schemas give `data` no
+    // `type`, so `null` is a valid value, distinct from no `data` at all.
+    let request = r#"{"vendorId":"v","data":null}"#;
+    let (value, out) = round_trip::<v2_0_1::DataTransferRequest>(request);
+    assert_eq!(value.data, Some(serde_json::Value::Null));
+    assert_eq!(out, request);
+    let (value, out) = round_trip::<v2_1::DataTransferRequest>(request);
+    assert_eq!(value.data, Some(serde_json::Value::Null));
+    assert_eq!(out, request);
+
+    let response = r#"{"status":"Accepted","data":null}"#;
+    let (value, out) = round_trip::<v2_0_1::DataTransferResponse>(response);
+    assert_eq!(value.data, Some(serde_json::Value::Null));
+    assert_eq!(out, response);
+    let (value, out) = round_trip::<v2_1::DataTransferResponse>(response);
+    assert_eq!(value.data, Some(serde_json::Value::Null));
+    assert_eq!(out, response);
+}
+
+#[test]
+fn a_data_transfer_without_data_or_with_other_data_is_unchanged() {
+    for request in [
+        r#"{"vendorId":"v"}"#,
+        r#"{"vendorId":"v","data":0}"#,
+        r#"{"vendorId":"v","data":"text"}"#,
+        r#"{"vendorId":"v","data":{"a":[null]}}"#,
+    ] {
+        let (value, out) = round_trip::<v2_0_1::DataTransferRequest>(request);
+        assert_eq!(
+            value.data.is_none(),
+            request == r#"{"vendorId":"v"}"#,
+            "{request}"
+        );
+        assert_eq!(out, request);
+        let (_, out) = round_trip::<v2_1::DataTransferRequest>(request);
+        assert_eq!(out, request);
+    }
+    let (value, out) = round_trip::<v2_0_1::DataTransferResponse>(r#"{"status":"Accepted"}"#);
+    assert_eq!(value.data, None);
+    assert_eq!(out, r#"{"status":"Accepted"}"#);
+}

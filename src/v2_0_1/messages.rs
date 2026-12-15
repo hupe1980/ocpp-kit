@@ -1544,6 +1544,7 @@ pub struct DataTransferRequest {
     pub message_id: Option<String>,
     /// Data without specified length or format. This needs to be decided by both parties (Open to implementation).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::types::untyped::option")]
     pub data: Option<serde_json::Value>,
     /// The `customData` member.
     #[serde(rename = "customData")]
@@ -1625,6 +1626,7 @@ pub struct DataTransferResponse {
     pub status_info: Option<StatusInfo>,
     /// Data without specified length or format, in response to request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "crate::types::untyped::option")]
     pub data: Option<serde_json::Value>,
     /// The `customData` member.
     #[serde(rename = "customData")]
