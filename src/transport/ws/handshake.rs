@@ -403,16 +403,38 @@ where
             "the server's Sec-WebSocket-Accept does not match the key that was sent".into(),
         ));
     }
+    // RFC 6455 §4.1 (client requirement 5) and §9.1: an extension in the response that was
+    // not in the request fails the connection. This holds whether or not anything was offered,
+    // so it is checked here rather than by the extension that was.
+    let answered = response.header_list("sec-websocket-extensions");
+    if let Some(name) = answered
+        .as_deref()
+        .and_then(|answered| unoffered_extension(request.extensions, answered))
+    {
+        return Err(TransportError::Configuration(format!(
+            "the server accepted the extension {name:?}, which was not offered"
+        )));
+    }
 
     Ok(ClientHandshake {
         subprotocol: response
             .header("sec-websocket-protocol")
             .map(ToOwned::to_owned),
         #[cfg(feature = "compression")]
-        extensions: response
-            .header("sec-websocket-extensions")
-            .map(ToOwned::to_owned),
+        extensions: answered,
         rest: response.rest,
+    })
+}
+
+/// The first extension in a `Sec-WebSocket-Extensions` response that `offer` does not name.
+fn unoffered_extension<'a>(offer: Option<&str>, answered: &'a str) -> Option<&'a str> {
+    fn names(list: &str) -> impl Iterator<Item = &str> {
+        list.split(',')
+            .map(|element| element.split(';').next().unwrap_or_default().trim())
+            .filter(|name| !name.is_empty())
+    }
+    names(answered).find(|name| {
+        !names(offer.unwrap_or_default()).any(|offered| offered.eq_ignore_ascii_case(name))
     })
 }
 
@@ -633,6 +655,95 @@ mod tests {
         assert!(request.is_websocket_upgrade());
         // The first WebSocket frame arrived in the same read and must not be lost.
         assert_eq!(request.head.rest, b"\x81\x03abc");
+    }
+
+    /// Runs the client handshake against a server that answers 101 with `answer` as its
+    /// `Sec-WebSocket-Extensions` lines.
+    async fn handshake_answered_with(
+        offer: Option<&str>,
+        answer: &[&str],
+    ) -> Result<ClientHandshake, TransportError> {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let answer: Vec<String> = answer.iter().map(|line| (*line).to_owned()).collect();
+        let server = tokio::spawn(async move {
+            let request = read_request(&mut server).await.unwrap();
+            let key = request.websocket_key().unwrap().to_owned();
+            let mut response = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\
+                 Sec-WebSocket-Protocol: ocpp2.0.1\r\n",
+                accept_key(&key)
+            );
+            for line in answer {
+                response.push_str("Sec-WebSocket-Extensions: ");
+                response.push_str(&line);
+                response.push_str("\r\n");
+            }
+            response.push_str("\r\n");
+            server.write_all(response.as_bytes()).await.unwrap();
+            server
+        });
+        let result = client_handshake(
+            &mut client,
+            &ClientRequest {
+                host: "localhost",
+                path: "/ocpp/CS-1",
+                subprotocols: "ocpp2.0.1",
+                authorization: None,
+                extensions: offer,
+            },
+        )
+        .await;
+        drop(server.await.unwrap());
+        result
+    }
+
+    #[tokio::test]
+    async fn an_extension_the_client_did_not_offer_fails_the_handshake() {
+        // RFC 6455 §4.1, client requirement 5 (and §9.1): an extension in the response that
+        // was not in the client's handshake MUST fail the WebSocket connection.
+        let error = handshake_answered_with(None, &["permessage-deflate"])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, TransportError::Configuration(_)), "{error}");
+
+        let error = handshake_answered_with(Some("permessage-deflate"), &["x-unknown"])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, TransportError::Configuration(_)), "{error}");
+
+        // Also when the unoffered extension is in a second element or a second header line.
+        for answer in [
+            &["permessage-deflate, x-unknown"][..],
+            &["permessage-deflate", "x-unknown"][..],
+        ] {
+            let error = handshake_answered_with(Some("permessage-deflate"), answer)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, TransportError::Configuration(_)), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_offered_extension_or_none_completes_the_handshake() {
+        assert!(handshake_answered_with(None, &[]).await.is_ok());
+        assert!(
+            handshake_answered_with(Some("permessage-deflate"), &[])
+                .await
+                .is_ok()
+        );
+        let handshake = handshake_answered_with(
+            Some("permessage-deflate; client_max_window_bits"),
+            &["Permessage-Deflate; server_no_context_takeover"],
+        )
+        .await
+        .unwrap();
+        #[cfg(feature = "compression")]
+        assert_eq!(
+            handshake.extensions.as_deref(),
+            Some("Permessage-Deflate; server_no_context_takeover")
+        );
+        let _ = handshake;
     }
 
     #[tokio::test]
