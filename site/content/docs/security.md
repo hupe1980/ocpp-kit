@@ -148,9 +148,10 @@ the *path*. A peer could then connect as `/ocpp/CS-VICTIM` with
 
 `rustls` negotiates TLS 1.2 and 1.3 only and offers no anonymous, null or export cipher suites
 — what A00.FR.313 / A00.FR.416 and A00.FR.320 / A00.FR.423 require. Nothing in this crate can
-configure it back below that line. The crypto provider is chosen explicitly rather than taken
-from the process-wide default, so a host application that installs a different one cannot
-silently change the cipher suites.
+configure it back below that line. The crypto provider is `aws-lc-rs`, chosen explicitly rather
+than taken from the process-wide default, so a host application that installs a different one
+cannot silently change the cipher suites. TLS 1.3 prefers the hybrid post-quantum key exchange
+`X25519MLKEM768` and falls back to classical groups.
 
 For profile 3 the CSMS receives the verified end-entity certificate as
 `Credentials::ClientCertificate`, so it can bind the certificate to the identity in the URL —

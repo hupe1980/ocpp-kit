@@ -11,7 +11,7 @@ repository = "https://github.com/hupe1980/ocpp-kit"
 
 [package]
 name = "ocpp-kit"
-version = "0.9.1"
+version = "0.10.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "Open Charge Point Protocol (OCPP 1.6J, 2.0.1, 2.1) toolkit for Rust: typed messages, OCPP-J framing, a sans-I/O protocol engine, and transports for charging stations, CSMS and local controllers."
@@ -50,7 +50,7 @@ tracing = { version = "0.1.41", optional = true, default-features = false, featu
 flate2 = { version = "1.1", optional = true, default-features = false, features = ["rust_backend"] }
 
 # --- TLS --------------------------------------------------------------------
-tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["tls12", "ring", "logging"] }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["tls12", "aws-lc-rs", "logging"] }
 rustls-pki-types = { version = "1.11", optional = true, features = ["std"] }
 webpki-roots = { version = "1.0", optional = true }
 # The certificate parser rustls already uses, for the wildcard check on a CSMS certificate.
