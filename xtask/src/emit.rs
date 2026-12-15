@@ -198,6 +198,11 @@ fn render_struct(def: &StructDef, spec: Option<&str>) -> String {
                 "    #[serde(deserialize_with = \"crate::types::integer::{with}\")]"
             );
         }
+        if !f.required && f.typed.ty == Ty::AnyJson {
+            // A member without a `type` can be `null`: keep a present `null` as
+            // `Some(Value::Null)` instead of reading it as an absent member.
+            out.push_str("    #[serde(deserialize_with = \"crate::types::untyped::option\")]\n");
+        }
         let _ = writeln!(out, "    pub {}: {},", f.rust, field_ty(f));
     }
     out.push_str("}\n\n");
