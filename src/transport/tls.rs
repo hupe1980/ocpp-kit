@@ -49,6 +49,9 @@ impl From<rustls::Error> for TlsError {
     }
 }
 
+// rustls 0.23.48 deprecates ring for lacking post-quantum key exchange; ring stays until a
+// switch to aws-lc-rs is decided.
+#[allow(deprecated)]
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     // Chosen explicitly rather than through the process-wide default, so a host application
     // that installs a different provider cannot silently change our cipher suites.

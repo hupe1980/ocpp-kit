@@ -8,6 +8,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [0.9.1] — 2026-12-15
 
+### Security
+
+- Requires `serde_json` 1.0.157 or later, which fixes RUSTSEC-2026-0649, RUSTSEC-2026-0650
+  (stack overflow on untrusted input) and RUSTSEC-2026-0659. Run `cargo update -p serde_json`.
+
 ### Fixed
 
 - A station fails the WebSocket handshake when the CSMS accepts an extension it did not offer,
