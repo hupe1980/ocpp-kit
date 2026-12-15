@@ -70,7 +70,7 @@ citations.
 | `std` | ✅ | `std` types and `std::error::Error`; off gives `alloc`-only L0–L2 |
 | `v1_6`, `v2_0_1`, `v2_1` | ✅ | The per-version types and dispatch tables |
 | `tokio` | – | L3: the Tokio + WebSocket transport |
-| `rustls` | – | TLS for security profiles 2 and 3 |
+| `rustls` | – | TLS for security profiles 2 and 3, on `aws-lc-rs` (needs a C compiler) |
 | `compression` | – | RFC 7692 `permessage-deflate`, required of a CSMS by 2.1 |
 | `getrandom` | – | An entropy source, so `MessageId`s are UUIDs. Implied by `tokio` |
 | `signed-messages` | – | JWS signed messages (Part 4 ch. 7) |

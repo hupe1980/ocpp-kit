@@ -37,8 +37,9 @@ failure an unstructured `serde` error. A second explicit pass is what makes the
 [spec-exact error codes](@/docs/framing.md) possible, and what leaves a cheap parse-only path
 for a Local Controller that only needs to relay.
 
-**`rustls` only.** Two TLS stacks means two attack surfaces and two configuration models. No
-`native-tls`.
+**`rustls` only, on `aws-lc-rs`.** Two TLS stacks means two attack surfaces and two
+configuration models. No `native-tls`. `aws-lc-rs` adds post-quantum key exchange, at the cost
+of a C compiler at build time.
 
 **Leniency is a bounded repair loop.** The strict parse runs first; only on failure is the
 offending member rewritten — identified by path — and the parse retried, up to `max_repairs`.

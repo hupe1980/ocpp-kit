@@ -160,7 +160,7 @@ $ ocpp station --url ws://… --identity CS-0001  # a mock charging station
 | `std` | ✅ | `std` types and `std::error::Error`; off gives `alloc`-only L0–L2 |
 | `v1_6`, `v2_0_1`, `v2_1` | ✅ | The per-version types and dispatch tables |
 | `tokio` | – | L3: the Tokio + WebSocket transport |
-| `rustls` | – | TLS for security profiles 2 and 3 |
+| `rustls` | – | TLS for security profiles 2 and 3, on `aws-lc-rs` (needs a C compiler) |
 | `compression` | – | RFC 7692 `permessage-deflate`, which 2.1 requires of a CSMS |
 | `signed-messages` | – | JWS signed messages (Part 4 ch. 7) |
 | `getrandom` | – | Random `MessageId`s and `transactionId`s, which is what Part 4 §4.1.4 and E01.FR.08 need; implied by `tokio` |
