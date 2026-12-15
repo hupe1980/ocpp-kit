@@ -257,3 +257,8 @@ a:hover { text-decoration-thickness: 2px; }
 .footer { border-top: 1px solid var(--border); background: var(--bg-soft); padding: 2rem 0; }
 .footer-inner p { margin: 0 0 .5rem; font-size: .9rem; }
 .footer-inner .muted { font-size: .82rem; }
+
+// FAQ on the landing page
+.faq details { border-bottom: 1px solid var(--border); padding: .75rem 0; max-width: 48rem; }
+.faq summary { cursor: pointer; font-weight: 600; }
+.faq details p { margin: .5rem 0 0; color: var(--fg-muted); }

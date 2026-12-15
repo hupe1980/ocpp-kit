@@ -24,6 +24,10 @@ Required fields are constructor arguments; optional ones are `with_…` setters.
 converts into a `String` is accepted, and the fields are public, so `..Default::default()`
 works where every field is optional.
 
+A member the schema leaves untyped, such as DataTransfer's `data` in 2.0.1 and 2.1, is a
+`serde_json::Value`. An explicit `null` decodes to `Some(Value::Null)` and is sent on as
+`null`. Only an absent member is `None`.
+
 ## Timestamps
 
 `types::DateTime` parses RFC 3339 timestamps with an explicit offset and serializes them in UTC.

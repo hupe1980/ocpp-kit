@@ -157,19 +157,13 @@ For profile 3 the CSMS receives the verified end-entity certificate as
 without that check, any certificate your roots trust could impersonate any station. That one
 *is* your `Authenticator`'s job: only you know how your certificates carry an identity.
 
-### One A00.FR.318 suite pair cannot be negotiated
+### The `TLS_RSA_*` suites of A00.FR.318
 
-A00.FR.318 lists the cipher suites a CSMS must support: `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`
-and `TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384` for an ECDSA certificate, and
-`TLS_RSA_WITH_AES_128_GCM_SHA256` and `TLS_RSA_WITH_AES_256_GCM_SHA384` for an RSA certificate.
-`rustls` does not implement RSA key exchange, by design, because it has no forward secrecy and
-PKCS#1 v1.5 padding attacks. So `ServerTls` cannot negotiate the two `TLS_RSA_*` suites, whatever
-the constructor, and neither can a `rustls::ServerConfig` passed to `ServerTls::from_config`.
-With an RSA certificate the CSMS negotiates `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` and
-`TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384` instead. A station that offers only the RSA key exchange
-pair, which A00.FR.319 permits, fails the handshake with an ocpp-kit CSMS that uses an RSA
-certificate. An ECDSA certificate avoids the problem: both of its A00.FR.318 suites are
-supported.
+`rustls` has no RSA key exchange (no forward secrecy), so no `ServerTls`, including one built
+with `from_config`, negotiates `TLS_RSA_WITH_AES_128_GCM_SHA256` or
+`TLS_RSA_WITH_AES_256_GCM_SHA384`. With an RSA certificate the CSMS offers the `TLS_ECDHE_RSA_*`
+GCM suites instead, so a station limited to the RSA key exchange pair (A00.FR.319) cannot
+connect. Use an ECDSA certificate: both `TLS_ECDHE_ECDSA_*` suites of A00.FR.318 are supported.
 
 ### Profile 2 and 3 on one listener
 

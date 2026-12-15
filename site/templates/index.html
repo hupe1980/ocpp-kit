@@ -4,6 +4,8 @@
 {% block og_title %}ocpp-kit — OCPP 1.6, 2.0.1 and 2.1 for Rust{% endblock %}
 {% block twitter_title %}ocpp-kit — OCPP 1.6, 2.0.1 and 2.1 for Rust{% endblock %}
 
+{% block structured_data %}{"@context":"https://schema.org","@graph":[{"@type":"SoftwareSourceCode","name":"ocpp-kit","description":"{{ config.description }}","url":"{{ config.base_url }}/","codeRepository":"{{ config.extra.repo }}","sameAs":["{{ config.extra.crate }}","{{ config.extra.api }}"],"programmingLanguage":{"@type":"ComputerLanguage","name":"Rust"},"license":["https://spdx.org/licenses/MIT.html","https://spdx.org/licenses/Apache-2.0.html"],"author":{"@type":"Person","name":"{{ config.extra.author }}"}},{"@type":"FAQPage","mainEntity":[{"@type":"Question","name":"Which OCPP versions does ocpp-kit support?","acceptedAnswer":{"@type":"Answer","text":"OCPP 1.6J, 2.0.1 and 2.1, over JSON and WebSocket (OCPP-J). All 39, 64 and 91 actions are typed Rust structs generated from the official OCA JSON schemas. SOAP (OCPP-S) is not supported."}},{"@type":"Question","name":"Can I build a charging station or a CSMS in Rust with it?","acceptedAnswer":{"@type":"Answer","text":"Yes. The tokio feature provides Station, Csms and LocalController transports with subprotocol negotiation, security profiles 0 to 3, reconnect back-off, network failover and a durable offline queue."}},{"@type":"Question","name":"Does ocpp-kit run on embedded devices or WebAssembly?","acceptedAnswer":{"@type":"Answer","text":"Messages, framing, the sans-I/O protocol engine and the domain blocks need only no_std and alloc. CI checks them on thumbv7em-none-eabihf and wasm32-unknown-unknown."}},{"@type":"Question","name":"Which TLS and security profiles are supported?","acceptedAnswer":{"@type":"Answer","text":"Security profiles 0 (1.6 only) to 3, using rustls with TLS 1.2 and 1.3. Profiles 2 and 3 can share one CSMS listener. The TLS_RSA key exchange suites are not available, because rustls omits them; ECDHE suites are."}},{"@type":"Question","name":"How do I test an OCPP implementation with it?","acceptedAnswer":{"@type":"Answer","text":"The testkit feature provides MockCsms and MockStation for loopback tests, and a simulated Ev and Wallbox that run charging sessions on a virtual clock. The ocpp CLI validates payloads and replays captures."}}]}]}{% endblock %}
+
 {% block content %}
 <section class="hero">
   <div class="wrap">
@@ -128,5 +130,29 @@
   <p class="muted">
     Enable <code>tokio</code> for WebSocket transport and <code>rustls</code> for TLS.
   </p>
+</section>
+
+<section class="wrap band faq">
+  <h2>FAQ</h2>
+    <details>
+      <summary>Which OCPP versions does ocpp-kit support?</summary>
+      <p>OCPP 1.6J, 2.0.1 and 2.1, over JSON and WebSocket (OCPP-J). All 39, 64 and 91 actions are typed Rust structs generated from the official OCA JSON schemas. SOAP (OCPP-S) is not supported.</p>
+    </details>
+    <details>
+      <summary>Can I build a charging station or a CSMS in Rust with it?</summary>
+      <p>Yes. The tokio feature provides Station, Csms and LocalController transports with subprotocol negotiation, security profiles 0 to 3, reconnect back-off, network failover and a durable offline queue.</p>
+    </details>
+    <details>
+      <summary>Does ocpp-kit run on embedded devices or WebAssembly?</summary>
+      <p>Messages, framing, the sans-I/O protocol engine and the domain blocks need only no_std and alloc. CI checks them on thumbv7em-none-eabihf and wasm32-unknown-unknown.</p>
+    </details>
+    <details>
+      <summary>Which TLS and security profiles are supported?</summary>
+      <p>Security profiles 0 (1.6 only) to 3, using rustls with TLS 1.2 and 1.3. Profiles 2 and 3 can share one CSMS listener. The TLS_RSA key exchange suites are not available, because rustls omits them; ECDHE suites are.</p>
+    </details>
+    <details>
+      <summary>How do I test an OCPP implementation with it?</summary>
+      <p>The testkit feature provides MockCsms and MockStation for loopback tests, and a simulated Ev and Wallbox that run charging sessions on a virtual clock. The ocpp CLI validates payloads and replays captures.</p>
+    </details>
 </section>
 {% endblock %}

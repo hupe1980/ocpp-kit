@@ -86,6 +86,8 @@ Two details that matter:
 * **A CSMS that declines is not an error.** Part 4 §3.4 says a station that finds compression
   unused should *not* close the connection — "turning off compression can be very useful during
   development, testing and debugging".
+* **An extension the station did not offer fails the handshake.** RFC 6455 §4.1 requires it,
+  whether or not the station offered compression.
 
 Context takeover is where the ratio comes from. OCPP traffic is extremely repetitive: the same
 action names, the same JSON keys, the same station identity, message after message. Carrying

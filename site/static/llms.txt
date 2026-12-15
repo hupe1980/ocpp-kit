@@ -1,0 +1,27 @@
+# ocpp-kit
+
+> Open Charge Point Protocol (OCPP 1.6J, 2.0.1 and 2.1) toolkit for Rust: typed messages generated from the official OCA JSON schemas, OCPP-J framing, a sans-I/O protocol engine, and Tokio/rustls transports for charging stations, CSMS backends and local controllers. MIT OR Apache-2.0.
+
+Install: `cargo add ocpp-kit --features tokio,rustls`
+
+## Docs
+
+- [Getting started](https://hupe1980.github.io/ocpp-kit/docs/getting-started/): connect a charging station to a CSMS
+- [Typed messages](https://hupe1980.github.io/ocpp-kit/docs/messages/): all 194 actions as Rust types
+- [OCPP-J framing](https://hupe1980.github.io/ocpp-kit/docs/framing/): CALL, CALLRESULT, CALLERROR, CALLRESULTERROR, SEND
+- [Sans-I/O engine](https://hupe1980.github.io/ocpp-kit/docs/engine/): timeouts, retries, offline queue, boot state machine
+- [Tokio transport](https://hupe1980.github.io/ocpp-kit/docs/transport/): Station, Csms, LocalController
+- [WebSocket and compression](https://hupe1980.github.io/ocpp-kit/docs/websocket/): RFC 6455 and permessage-deflate
+- [Security](https://hupe1980.github.io/ocpp-kit/docs/security/): security profiles 0-3, Basic auth, TLS, signed messages
+- [Version differences](https://hupe1980.github.io/ocpp-kit/docs/versions/): where 1.6J, 2.0.1 and 2.1 disagree
+- [Domain building blocks](https://hupe1980.github.io/ocpp-kit/docs/domain/): device model, transactions, smart charging
+- [Signed meter values](https://hupe1980.github.io/ocpp-kit/docs/metering/)
+- [Talking to real hardware](https://hupe1980.github.io/ocpp-kit/docs/interop/): lenient decoding and quirks
+- [Testing and conformance](https://hupe1980.github.io/ocpp-kit/docs/testing/)
+- [The ocpp CLI](https://hupe1980.github.io/ocpp-kit/docs/cli/)
+
+## Reference
+
+- [API reference (docs.rs)](https://docs.rs/ocpp-kit)
+- [crates.io](https://crates.io/crates/ocpp-kit)
+- [Source (GitHub)](https://github.com/hupe1980/ocpp-kit)
