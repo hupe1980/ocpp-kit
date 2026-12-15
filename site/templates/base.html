@@ -31,7 +31,7 @@
 <link rel="stylesheet" href="{{ get_url(path='style.css') }}">
 
 <script type="application/ld+json">
-{% block structured_data %}{"@context":"https://schema.org","@type":"SoftwareSourceCode","name":"ocpp-kit","description":"{{ config.description }}","codeRepository":"{{ config.extra.repo }}","programmingLanguage":{"@type":"ComputerLanguage","name":"Rust"},"license":"https://spdx.org/licenses/Apache-2.0.html","author":{"@type":"Person","name":"{{ config.extra.author }}"},"keywords":"OCPP, OCPP 2.1, OCPP 2.0.1, OCPP 1.6J, EV charging, CSMS, charging station, local controller, Rust, WebSocket"}{% endblock %}
+{% block structured_data %}{"@context":"https://schema.org","@type":"SoftwareSourceCode","name":"ocpp-kit","description":"{{ config.description }}","codeRepository":"{{ config.extra.repo }}","programmingLanguage":{"@type":"ComputerLanguage","name":"Rust"},"url":"{{ config.base_url }}/","sameAs":["{{ config.extra.crate }}","{{ config.extra.api }}"],"license":["https://spdx.org/licenses/MIT.html","https://spdx.org/licenses/Apache-2.0.html"],"author":{"@type":"Person","name":"{{ config.extra.author }}"},"keywords":"OCPP, OCPP 2.1, OCPP 2.0.1, OCPP 1.6J, EV charging, CSMS, charging station, local controller, Rust, WebSocket"}{% endblock %}
 </script>
 </head>
 <body>

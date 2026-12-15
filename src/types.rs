@@ -279,14 +279,9 @@ pub mod integer {
     }
 }
 
-/// Deserialization of the optional members whose schema gives no `type`
-/// (DataTransfer's `data` in OCPP 2.0.1 and 2.1).
-///
-/// Without a `type`, `null` is one of the values such a member can take. `serde` reads a
-/// present `null` into `None` for an `Option`, the same as an absent member, so a decoded
-/// `"data": null` would be sent on without `data`. The generated types use this function on
-/// those members: a present member, `null` included, becomes `Some`, and only an absent
-/// member (through `#[serde(default)]`) stays `None`.
+/// Optional members whose schema gives no `type`, such as DataTransfer's `data` in 2.0.1 and
+/// 2.1: `null` is a value there, so it decodes to `Some(Value::Null)`. Only an absent member
+/// (through `#[serde(default)]`) is `None`.
 #[doc(hidden)]
 pub mod untyped {
     use serde::{Deserialize, Deserializer};

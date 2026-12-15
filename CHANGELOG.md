@@ -6,6 +6,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.9.1] — 2026-12-15
+
+### Fixed
+
+- A station fails the WebSocket handshake when the CSMS accepts an extension it did not offer,
+  including one listed after `permessage-deflate` or on a second header line (RFC 6455 §4.1).
+  ([#14](https://github.com/hupe1980/ocpp-kit/issues/14))
+- 2.0.1 and 2.1 DataTransfer: `"data": null` decodes to `Some(Value::Null)` and is sent on as
+  `null` instead of being dropped. ([#16](https://github.com/hupe1980/ocpp-kit/issues/16))
+
+### Documentation
+
+- The security guide states that the `TLS_RSA_*` suites of A00.FR.318 cannot be negotiated, and
+  what to use instead. ([#12](https://github.com/hupe1980/ocpp-kit/issues/12))
+
 ## [0.9.0] — 2026-11-28
 
 ### Changed
@@ -539,7 +554,8 @@ property tests over the engine, the ledger and the composite-schedule calculatio
 interop against an independent implementation; end-to-end tests over real sockets; four
 `cargo fuzz` targets; and `thumbv7em-none-eabihf` (`no_std`) and `wasm32` builds in CI.
 
-[Unreleased]: https://github.com/hupe1980/ocpp-kit/compare/v0.9.0...HEAD
+[Unreleased]: https://github.com/hupe1980/ocpp-kit/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/hupe1980/ocpp-kit/releases/tag/v0.9.1
 [0.9.0]: https://github.com/hupe1980/ocpp-kit/releases/tag/v0.9.0
 [0.8.0]: https://github.com/hupe1980/ocpp-kit/releases/tag/v0.8.0
 [0.7.0]: https://github.com/hupe1980/ocpp-kit/releases/tag/v0.7.0
