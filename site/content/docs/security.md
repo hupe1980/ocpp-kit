@@ -152,6 +152,11 @@ configure it back below that line. The crypto provider is chosen explicitly rath
 from the process-wide default, so a host application that installs a different one cannot
 silently change the cipher suites.
 
+For profile 3 the CSMS receives the verified end-entity certificate as
+`Credentials::ClientCertificate`, so it can bind the certificate to the identity in the URL —
+without that check, any certificate your roots trust could impersonate any station. That one
+*is* your `Authenticator`'s job: only you know how your certificates carry an identity.
+
 ### One A00.FR.318 suite pair cannot be negotiated
 
 A00.FR.318 lists the cipher suites a CSMS must support: `TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256`
@@ -165,11 +170,6 @@ With an RSA certificate the CSMS negotiates `TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA2
 pair, which A00.FR.319 permits, fails the handshake with an ocpp-kit CSMS that uses an RSA
 certificate. An ECDSA certificate avoids the problem: both of its A00.FR.318 suites are
 supported.
-
-For profile 3 the CSMS receives the verified end-entity certificate as
-`Credentials::ClientCertificate`, so it can bind the certificate to the identity in the URL —
-without that check, any certificate your roots trust could impersonate any station. That one
-*is* your `Authenticator`'s job: only you know how your certificates carry an identity.
 
 ### Profile 2 and 3 on one listener
 
