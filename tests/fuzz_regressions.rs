@@ -24,7 +24,7 @@ use ocpp_kit::rpc::Frame;
 use ocpp_kit::v2_1;
 use serde_json::value::RawValue;
 
-const TARGETS: [&str; 4] = ["engine", "frame", "payload", "websocket"];
+const TARGETS: [&str; 5] = ["engine", "frame", "handshake", "payload", "websocket"];
 
 /// `fuzz/fuzz_targets/frame.rs`.
 fn check_frame(data: &[u8]) {
@@ -137,6 +137,22 @@ fn check_websocket(data: &[u8]) {
     }
 }
 
+/// `fuzz/fuzz_targets/handshake.rs`. The parser is behind the `tokio` feature.
+#[cfg(feature = "tokio")]
+fn check_handshake(data: &[u8]) {
+    use ocpp_kit::transport::ws_fuzz::upgrade_defect;
+
+    let defect = upgrade_defect(data);
+    if let Some(defect) = defect {
+        assert!(matches!(defect.status(), 400 | 405 | 426), "{defect:?}");
+    }
+    assert_eq!(
+        defect,
+        upgrade_defect(data),
+        "parsing must be deterministic"
+    );
+}
+
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
@@ -210,6 +226,12 @@ fn engine_inputs_hold_the_engine_property() {
 #[test]
 fn websocket_inputs_hold_the_websocket_property() {
     replay("websocket", check_websocket, true);
+}
+
+#[cfg(feature = "tokio")]
+#[test]
+fn handshake_inputs_hold_the_handshake_property() {
+    replay("handshake", check_handshake, true);
 }
 
 #[test]

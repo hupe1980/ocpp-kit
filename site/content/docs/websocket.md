@@ -31,7 +31,9 @@ widened where the specification demands it.
 * **The handshake**, on both sides, because OCPP puts requirements on it a generic callback
   cannot meet — 404 for an unknown identity, 401 for bad credentials, and a *successful*
   handshake with no subprotocol header followed by an immediate close when there is no common
-  version.
+  version. A server refuses every request RFC 6455 §4.2.1 and RFC 9112 refuse — below HTTP/1.1,
+  a key that is not 16 bytes, a missing `Host`, smuggling-prone header lines — with the
+  [status that names it](@/docs/transport.md#why-a-connection-was-refused).
 * **RFC 7692**, with context takeover, `no_context_takeover`, and decompression bounded as it
   inflates so a compressed payload cannot expand past the message limit. `RSV1` means
   "compressed", and only where §6 puts it: on the first frame of a data message. On a

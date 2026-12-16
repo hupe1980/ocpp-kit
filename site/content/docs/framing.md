@@ -74,12 +74,16 @@ before it; a broken `SEND`, or a `CALLERROR` that is itself broken, gets nothing
 use ocpp_kit::Version;
 use ocpp_kit::rpc::{ErrorCode, Frame, FrameReply};
 
-// The MessageId is not a string, so it "could not be read" — Part 4 §4.1.1 says to answer
+// The MessageId is not a string, so it "cannot be read": Part 4 §4.2.3 says to answer
 // with the literal id "-1".
 let error = Frame::parse(r#"[2,123,"Heartbeat",{}]"#, Version::V2_1).unwrap_err();
 assert_eq!(error.reply_id().as_str(), "-1");
 assert_eq!(error.error_code(), ErrorCode::RpcFrameworkError);
 assert_eq!(error.reply(Version::V2_1), FrameReply::CallError);
+
+// A readable id is always quoted, even when the frame is short of elements.
+let error = Frame::parse(r#"[2,"id-1","Heartbeat"]"#, Version::V2_1).unwrap_err();
+assert_eq!(error.reply_id().as_str(), "id-1");
 
 // The same defect in a CALLRESULT is answered differently, and only 2.1 can answer at all.
 let error = Frame::parse(r#"[3,123,{}]"#, Version::V2_1).unwrap_err();

@@ -1,0 +1,8 @@
+GET /ocpp/CS-1 HTTP/1.1
+Host: csms.example
+Upgrade: websocket
+Connection: Upgrade
+Sec-WebSocket-Version: 13
+Sec-WebSocket-Key: YWJj
+Sec-WebSocket-Protocol: ocpp2.1, ocpp2.0.1
+

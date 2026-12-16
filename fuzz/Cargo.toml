@@ -43,3 +43,10 @@ path = "fuzz_targets/websocket.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "handshake"
+path = "fuzz_targets/handshake.rs"
+test = false
+doc = false
+bench = false

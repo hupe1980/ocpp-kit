@@ -47,6 +47,7 @@ pub use station::{Station, StationBuilder};
 pub use stream::MaybeTls;
 #[cfg(feature = "compression")]
 pub use ws::deflate::{DeflateError, DeflateParams, NegotiationError as DeflateNegotiationError};
+pub use ws::handshake::UpgradeDefect;
 pub use ws::{
     CloseCode, CloseFrame, Config as WsConfig, Message as WsMessage, ProtocolError, Role as WsRole,
     WsError,
@@ -81,6 +82,22 @@ pub mod ws_fuzz {
     /// Decodes one message, if the buffer holds a whole one.
     pub fn decode(codec: &mut WsCodec, buffer: &mut BytesMut) -> Result<Option<Message>, WsError> {
         codec.decode(buffer)
+    }
+
+    /// Parses `head` as an upgrade request (everything up to the first blank line, or all of
+    /// it) and returns the first rule it breaks.
+    pub fn upgrade_defect(head: &[u8]) -> Option<super::UpgradeDefect> {
+        let end = head
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap_or(head.len());
+        let request = super::ws::handshake::UpgradeRequest::new(super::ws::handshake::Head::parse(
+            &head[..end],
+            Vec::new(),
+        ));
+        // The other readers of a request the server runs before it answers.
+        let _ = (request.identity(), request.subprotocols());
+        request.upgrade_defect()
     }
 
     /// Encodes one message.

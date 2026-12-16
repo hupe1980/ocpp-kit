@@ -294,7 +294,7 @@ response, and a pin refusal the same handshake as a version mismatch.
 
 | `Refusal` | `status()` | Cause |
 |---|---|---|
-| `BadUpgrade { status }` | 400 / 426 | not a WebSocket upgrade, or not version 13 (RFC 6455 §4.2.1, §4.4) |
+| `BadUpgrade(defect)` | 400 / 405 / 426 | the request breaks an upgrade rule; see below |
 | `NoIdentity` | 400 | no usable identity in the path |
 | `UsernameMismatch` | 401 | Basic username ≠ the identity in the URL (A00.FR.204/207) |
 | `Rejected` | 401 | the authenticator rejected the credentials |
@@ -304,10 +304,27 @@ response, and a pin refusal the same handshake as a version mismatch.
 | `VersionNotOffered { required, offered }` | 101 | the pinned version was not offered, or is not served |
 | `Duplicate` | 101 | a session for the identity is open and `supersede_existing(false)`; closed with 1008 |
 | `TimedOut` | — | the handshake outlived `handshake_timeout` |
-| `Failed(error)` | — | TLS, I/O, or a malformed request |
+| `Failed(error)` | — | TLS or I/O failed, or the head exceeded 16 KiB |
 
 A peer that connects and closes without sending a request — a load balancer's TCP probe — is not
 reported: nothing was asked, so nothing was refused.
+
+The CSMS and the Local Controller check every upgrade request against RFC 6455 §4.2.1 and
+RFC 9112 and refuse the first rule broken. `UpgradeDefect` carries no request bytes, so it is
+safe to log:
+
+| `UpgradeDefect` | Status | Refused |
+|---|---|---|
+| `MalformedRequest` | 400 | a request line that is not `GET /path HTTP/x.y`; a header line with whitespace before the colon, a folded line, or no colon |
+| `MethodNotAllowed` | 405 + `Allow: GET` | any method but `GET` |
+| `HttpVersion` | 400 | below HTTP/1.1 |
+| `NotAnUpgrade` | 400 | no `Upgrade: websocket` or `Connection: Upgrade` |
+| `UnsupportedVersion` | 426 + `Sec-WebSocket-Version: 13` | `Sec-WebSocket-Version` other than 13 |
+| `InvalidKey` | 400 | `Sec-WebSocket-Key` absent, repeated, or not base64 of 16 bytes |
+| `InvalidHost` | 400 | `Host` absent, empty or repeated |
+
+The header-line rules matter behind a reverse proxy: a request that the proxy and the CSMS
+would read differently is refused rather than smuggled through.
 
 ## Local Controller
 
@@ -349,6 +366,9 @@ let controller = LocalController::builder()
   believing it is online and so *not queueing*. Set it with `keepalive(…)`.
 * The OCPP-J text is relayed unchanged, so a [signed message](@/docs/security.md#signed-messages)
   still verifies at the far end.
+* The station edge is bounded like the CSMS's: `handshake_timeout` (15 s) and
+  `max_pending_handshakes` (512), and a malformed upgrade gets the
+  [same status](#why-a-connection-was-refused). Refusals are logged through `tracing`.
 
 ## Handlers
 

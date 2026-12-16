@@ -1366,6 +1366,39 @@ fn an_unreadable_call_result_is_answered_with_a_call_result_error_on_21() {
     );
 }
 
+/// hupe1980/ocpp-kit#20: a CALL without a payload is answered with its own id on every
+/// version, so the caller correlates the CALLERROR instead of waiting for its timeout; on 2.1 a
+/// short CALLRESULT gets a CALLRESULTERROR with its id.
+#[test]
+fn a_short_frame_is_answered_with_its_own_id() {
+    for (version, code) in [
+        (Version::V1_6, "GenericError"),
+        (Version::V2_0_1, "RpcFrameworkError"),
+        (Version::V2_1, "RpcFrameworkError"),
+    ] {
+        let mut engine = Engine::new(EngineConfig::new(Role::Csms, version));
+        engine.handle(NOW, Input::Connected { version });
+        let mut recorder = Recorder::new();
+        engine.handle(NOW, Input::Received(r#"[2,"id-1","Heartbeat"]"#));
+        recorder.drain(&mut engine);
+        let frame = recorder.only_frame();
+        assert!(
+            frame.starts_with(&format!(r#"[4,"id-1","{code}","#)),
+            "{version}: {frame}"
+        );
+    }
+
+    let mut engine = booted_station(Version::V2_1);
+    let mut recorder = Recorder::new();
+    engine.handle(NOW, Input::Received(r#"[3,"id-2"]"#));
+    recorder.drain(&mut engine);
+    let frame = recorder.only_frame();
+    assert!(
+        frame.starts_with(r#"[5,"id-2","RpcFrameworkError","#),
+        "{frame}"
+    );
+}
+
 /// Before 2.1 there is no `CALLRESULTERROR`, and a `CALLERROR` would be the wrong message —
 /// so the failure stays local and nothing is sent.
 #[test]

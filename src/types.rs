@@ -451,7 +451,7 @@ impl std::error::Error for IdentityError {}
 // MessageId
 // ---------------------------------------------------------------------------
 
-/// The maximum length of an OCPP-J message id, in characters (Part 4 §4.1.1).
+/// The maximum length of an OCPP-J message id, in characters (Part 4 §4.1.4).
 pub const MESSAGE_ID_MAX_LEN: usize = 36;
 
 /// An OCPP-J `MessageId` (1.6J calls it `UniqueId`): a string of at most 36 characters that
@@ -502,7 +502,7 @@ impl MessageId {
     }
 
     /// The id OCPP 2.x prescribes when the incoming `MessageId` itself could not be read
-    /// (Part 4 §4.1.1).
+    /// (Part 4 §4.2.3).
     #[must_use]
     pub fn unreadable() -> Self {
         Self("-1".to_owned())

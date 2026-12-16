@@ -282,6 +282,40 @@ def websocket_seeds():
     write("websocket", "length-64bit-msb", struct.pack("!BBQ", 0x81, 0xFF, 1 << 63) + key)
 
 
+def handshake_seeds():
+    """Upgrade requests: one conforming, then one per rule the server checks, broken."""
+    valid = [
+        "GET /ocpp/CS-1 HTTP/1.1",
+        "Host: csms.example",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        "Sec-WebSocket-Version: 13",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        "Sec-WebSocket-Protocol: ocpp2.1, ocpp2.0.1",
+    ]
+
+    def head(lines):
+        return "\r\n".join(lines) + "\r\n\r\n"
+
+    def swap(index, line):
+        return head(valid[:index] + ([line] if line else []) + valid[index + 1:])
+
+    write("handshake", "valid", head(valid))
+    write("handshake", "http-1.0", swap(0, "GET /ocpp/CS-1 HTTP/1.0"))
+    write("handshake", "post", swap(0, "POST /ocpp/CS-1 HTTP/1.1"))
+    write("handshake", "request-line-short", swap(0, "GET /ocpp/CS-1"))
+    write("handshake", "no-host", swap(1, None))
+    write("handshake", "host-twice", head(valid + ["Host: other"]))
+    write("handshake", "space-before-colon", swap(1, "Host : csms.example"))
+    write("handshake", "obs-fold", head(valid + [" folded"]))
+    write("handshake", "no-colon", head(valid + ["no colon"]))
+    write("handshake", "not-upgrade", swap(2, None))
+    write("handshake", "version-8", swap(4, "Sec-WebSocket-Version: 8"))
+    write("handshake", "key-3-bytes", swap(5, "Sec-WebSocket-Key: YWJj"))
+    write("handshake", "key-twice", head(valid + [valid[5]]))
+    write("handshake", "frames-after-head", head(valid).encode() + b"\x81\x83\x00\x00\x00\x00abc")
+
+
 def main():
     if os.path.isdir(OUT):
         shutil.rmtree(OUT)
@@ -289,6 +323,7 @@ def main():
     frame_seeds()
     engine_seeds()
     websocket_seeds()
+    handshake_seeds()
     for target in sorted(os.listdir(OUT)):
         files = os.listdir(os.path.join(OUT, target))
         size = sum(os.path.getsize(os.path.join(OUT, target, f)) for f in files)

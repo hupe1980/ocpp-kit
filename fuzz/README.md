@@ -1,6 +1,6 @@
 # Fuzzing
 
-Four `cargo fuzz` targets over the code that faces hostile input:
+Five `cargo fuzz` targets over the code that faces hostile input:
 
 | Target | Input | Property |
 |---|---|---|
@@ -8,6 +8,7 @@ Four `cargo fuzz` targets over the code that faces hostile input:
 | `payload` | selector byte + JSON payload | the selector picks a 2.1 action (`v2_1::Action::ALL[b % len]`); decoding never panics under strict, pedantic or lenient; the output decodes again under the policy that produced it |
 | `engine` | newline-separated frames | a 2.1 station engine and CSMS engine survive the sequence and only emit frames they can parse |
 | `websocket` | raw bytes off the socket | the RFC 6455 codec (both roles, no deflate) terminates, never panics, round-trips what it decodes |
+| `handshake` | an HTTP upgrade request | the server's request validation never panics, is deterministic, and refuses only with 400, 405 or 426 |
 
 ## Layout
 
@@ -39,7 +40,7 @@ CI builds every target on each push; running them is a local step, with the budg
 
 ```sh
 python3 -I fuzz/seeds/generate.py                       # -> fuzz/seeds/out/<target>/
-for t in engine frame payload websocket; do
+for t in engine frame handshake payload websocket; do
   rm -rf fuzz/corpus/$t && mkdir -p fuzz/corpus/$t
   cargo +nightly fuzz run $t fuzz/corpus/$t fuzz/seeds/out/$t -- -merge=1
 done
