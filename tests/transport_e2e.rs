@@ -11,7 +11,7 @@ use ocpp_kit::rpc::CallError;
 use ocpp_kit::transport::{
     Admission, Auth, AuthOutcome, BoxFuture, Csms, CsmsHandle, Ctx, Direction, Ended, Handle,
     Handler, LocalController, NetworkProfile, NetworkProfiles, Refusal, RelayDecision,
-    SecurityProfile, SessionEvent, Station, TransportError,
+    SecurityProfile, SessionEvent, Station, TransportError, UpgradeDefect,
 };
 use ocpp_kit::types::Identity;
 use ocpp_kit::version::NegotiationError;
@@ -701,6 +701,75 @@ async fn a_local_controller_ends_a_leg_that_stops_answering_pings() {
         ended,
         Ok(true),
         "a leg that stops answering pings must be closed, not left hanging"
+    );
+}
+
+/// A Local Controller applies the CSMS's upgrade rules and admission control: a malformed
+/// upgrade gets its status, and a connection that sends nothing is closed after the handshake
+/// timeout instead of holding a task for ever.
+#[tokio::test]
+async fn a_local_controller_refuses_bad_upgrades_and_drops_silent_connections() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    async fn answer(port: u16, request: &str) -> String {
+        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut received = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), socket.read_to_end(&mut received))
+            .await
+            .expect("the controller closed the connection");
+        String::from_utf8_lossy(&received).into_owned()
+    }
+
+    let lc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lc_port = lc_listener.local_addr().unwrap().port();
+    let controller = LocalController::builder()
+        .bind(lc_listener.local_addr().unwrap())
+        // Never reached: every request below is refused before the upstream connect.
+        .upstream("ws://127.0.0.1:9/ocpp")
+        .handshake_timeout(Duration::from_millis(200))
+        .max_pending_handshakes(1)
+        .build()
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = controller.serve_on(lc_listener).await;
+    });
+
+    let valid = "GET /ocpp/CS-LC HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Protocol: ocpp2.1\r\n\r\n";
+
+    // A silent connection holds the only handshake slot until the timeout frees it; the
+    // request behind it still gets its answer.
+    let mut silent = tokio::net::TcpStream::connect(("127.0.0.1", lc_port))
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let refused = answer(lc_port, &valid.replace("HTTP/1.1", "HTTP/1.0")).await;
+    assert!(refused.starts_with("HTTP/1.1 400 "), "{refused}");
+    assert!(
+        started.elapsed() >= Duration::from_millis(150),
+        "the bound was not applied"
+    );
+    let mut buffer = [0u8; 16];
+    let closed = tokio::time::timeout(Duration::from_secs(2), silent.read(&mut buffer)).await;
+    assert!(matches!(closed, Ok(Ok(0) | Err(_))), "{closed:?}");
+
+    let refused = answer(lc_port, &valid.replace("dGhlIHNhbXBsZSBub25jZQ==", "YWJj")).await;
+    assert!(refused.starts_with("HTTP/1.1 400 "), "{refused}");
+    let refused = answer(
+        lc_port,
+        &valid.replace("Host: 127.0.0.1", "Host: a\r\nHost: b"),
+    )
+    .await;
+    assert!(refused.starts_with("HTTP/1.1 400 "), "{refused}");
+    let refused = answer(lc_port, &valid.replacen("GET", "PUT", 1)).await;
+    assert!(
+        refused.starts_with("HTTP/1.1 405 ") && refused.contains("Allow: GET"),
+        "{refused}"
     );
 }
 
@@ -2174,9 +2243,46 @@ mod edge {
         .await;
         let (_, reason) = next_refusal(&mut fleet).await;
         assert!(
-            matches!(reason, Refusal::BadUpgrade { status: 426 }),
+            matches!(
+                reason,
+                Refusal::BadUpgrade(UpgradeDefect::UnsupportedVersion)
+            ),
             "{reason}"
         );
+        assert_eq!(reason.status(), Some(426));
+
+        // hupe1980/ocpp-kit#20: HTTP/1.0 and a key that is not 16 bytes get 400, never 101.
+        for (request, expected) in [
+            (
+                upgrade("CS-ANY", "ocpp2.1", "CS-ANY", PASSWORD).replace("HTTP/1.1", "HTTP/1.0"),
+                UpgradeDefect::HttpVersion,
+            ),
+            (
+                upgrade("CS-ANY", "ocpp2.1", "CS-ANY", PASSWORD)
+                    .replace("dGhlIHNhbXBsZSBub25jZQ==", "YWJj"),
+                UpgradeDefect::InvalidKey,
+            ),
+            (
+                upgrade("CS-ANY", "ocpp2.1", "CS-ANY", PASSWORD)
+                    .replace("Host: 127.0.0.1", "Host : 127.0.0.1"),
+                UpgradeDefect::MalformedRequest,
+            ),
+        ] {
+            let answer = raw(port, &request).await;
+            assert!(
+                answer.starts_with(b"HTTP/1.1 400 "),
+                "{expected:?}: {answer:?}"
+            );
+            let (_, reason) = next_refusal(&mut fleet).await;
+            assert!(
+                matches!(reason, Refusal::BadUpgrade(d) if d == expected),
+                "{reason}"
+            );
+            assert!(
+                reason.to_string().contains(&expected.to_string()),
+                "{reason}"
+            );
+        }
 
         // Opened a socket and said nothing: timed out, with no response.
         let silent = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -2185,12 +2291,20 @@ mod edge {
         assert_eq!((identity, reason.status()), (None, None));
         drop(silent);
 
-        // A malformed request: failed, and the peer's text is escaped (SR-002).
-        raw(port, "\x1b[31mPOST /ocpp/CS-ANY HTTP/1.1\r\n\r\n").await;
+        // Not a GET: 405 with Allow, and none of the peer's bytes in the reason.
+        let answer = raw(port, "\x1b[31mPOST /ocpp/CS-ANY HTTP/1.1\r\n\r\n").await;
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(
+            answer.starts_with("HTTP/1.1 405 ") && answer.contains("Allow: GET\r\n"),
+            "{answer}"
+        );
         let (_, reason) = next_refusal(&mut fleet).await;
-        assert!(matches!(reason, Refusal::Failed(_)), "{reason}");
+        assert!(
+            matches!(reason, Refusal::BadUpgrade(UpgradeDefect::MethodNotAllowed)),
+            "{reason}"
+        );
         let line = reason.to_string();
-        assert!(!line.contains('\x1b') && !line.contains('\n'), "{line:?}");
+        assert!(!line.contains('\x1b') && !line.contains("POST"), "{line:?}");
 
         // A TCP health probe — connect, close — is not a refusal.
         drop(TcpStream::connect(("127.0.0.1", port)).await.unwrap());

@@ -6,6 +6,42 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.11.0] — 2026-12-16
+
+The CSMS and the Local Controller refuse every upgrade that RFC 6455 and RFC 9112 refuse, and
+say which rule it broke. A short frame is answered with its own id.
+([#20](https://github.com/hupe1980/ocpp-kit/issues/20))
+
+### Fixed
+
+- A CALL without a payload (`[2, "id-1", "Heartbeat"]`), or any frame short of elements whose
+  `MessageId` is readable, is answered with that id instead of `"-1"`. The caller correlates
+  the CALLERROR (CALLRESULTERROR on 2.1) and no longer waits for its timeout.
+- The server refuses an upgrade below HTTP/1.1 and a `Sec-WebSocket-Key` that is absent,
+  repeated or not base64 of 16 bytes with 400 (RFC 6455 §4.2.1). It also refuses an absent or
+  repeated `Host`, and header lines with whitespace before the colon, folded lines and lines
+  without a colon (RFC 9112 §3.2, §5.1, §5.2: the request-smuggling forms). A method other than
+  `GET` gets 405 with `Allow: GET` instead of a dropped socket.
+- The Local Controller had no handshake timeout and no bound on pending handshakes, so a
+  connection that sent nothing held a task for ever. It now applies the CSMS's rules and
+  answers.
+
+### Added
+
+- `UpgradeDefect`: the rule an upgrade broke, with `status()` and `reason()`. It contains no
+  request bytes.
+- `LocalControllerBuilder::handshake_timeout` (default 15 s) and `max_pending_handshakes`
+  (default 512).
+- Fuzz target `handshake`.
+
+### Changed
+
+- **Breaking:** `Refusal::BadUpgrade { status }` is now `Refusal::BadUpgrade(UpgradeDefect)`.
+  Match `BadUpgrade(defect)` and read `defect.status()`. Upgrades that used to end in
+  `Refusal::Failed` (a non-GET method) are now `BadUpgrade(MethodNotAllowed)`.
+- **Breaking:** `FrameError::WrongArity` has a new field, `id: Option<MessageId>`. Patterns
+  that list every field add `id` or `..`.
+
 ## [0.10.0] — 2026-12-15
 
 ### Changed
@@ -567,7 +603,8 @@ property tests over the engine, the ledger and the composite-schedule calculatio
 interop against an independent implementation; end-to-end tests over real sockets; four
 `cargo fuzz` targets; and `thumbv7em-none-eabihf` (`no_std`) and `wasm32` builds in CI.
 
-[Unreleased]: https://github.com/hupe1980/ocpp-kit/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/hupe1980/ocpp-kit/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/hupe1980/ocpp-kit/releases/tag/v0.11.0
 [0.10.0]: https://github.com/hupe1980/ocpp-kit/releases/tag/v0.10.0
 [0.9.1]: https://github.com/hupe1980/ocpp-kit/releases/tag/v0.9.1
 [0.9.0]: https://github.com/hupe1980/ocpp-kit/releases/tag/v0.9.0

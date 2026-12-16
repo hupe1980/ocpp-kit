@@ -54,19 +54,61 @@ pub(crate) fn client_key() -> Result<String, TransportError> {
 /// A parsed HTTP head: a request line or status line, plus lower-cased header names.
 #[derive(Debug)]
 pub(crate) struct Head {
-    /// For a request, the path; for a response, the status code as text.
-    pub(crate) target: String,
+    /// The request line or the status line, verbatim.
+    pub(crate) start_line: String,
     pub(crate) headers: Vec<(String, String)>,
+    /// A header line was not a well-formed `field-line` (RFC 9112 §5): whitespace before the
+    /// colon, an `obs-fold` continuation, no colon, or a name that is not a token. A server
+    /// refuses the request (RFC 9112 §5.1, §5.2).
+    pub(crate) malformed: bool,
     /// Bytes that arrived after the head — the first WebSocket frames.
     pub(crate) rest: Vec<u8>,
 }
 
 impl Head {
+    /// Parses a head (without the blank line that ends it).
+    pub(crate) fn parse(head: &[u8], rest: Vec<u8>) -> Self {
+        let text = String::from_utf8_lossy(head);
+        let mut lines = text.split("\r\n");
+        let start_line = lines.next().unwrap_or_default().to_owned();
+        let mut headers = Vec::new();
+        let mut malformed = false;
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            let Some((name, value)) = line.split_once(':') else {
+                malformed = true;
+                continue;
+            };
+            // A name is a non-empty token, which rules out leading whitespace (`obs-fold`)
+            // and whitespace before the colon. The line is still kept, trimmed: only a
+            // server must refuse it (RFC 9112 §5.1), and a client reading a sloppy response
+            // is better served by the lenient reading.
+            malformed |= !is_token(name);
+            let name = name.trim();
+            if is_token(name) {
+                headers.push((name.to_ascii_lowercase(), value.trim().to_owned()));
+            }
+        }
+        Self {
+            start_line,
+            headers,
+            malformed,
+            rest,
+        }
+    }
+
     pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
+    }
+
+    /// How many lines carry `name`.
+    fn header_count(&self, name: &str) -> usize {
+        self.headers.iter().filter(|(key, _)| key == name).count()
     }
 
     /// A list-valued header, with every occurrence joined.
@@ -101,6 +143,14 @@ impl Head {
     }
 }
 
+/// RFC 9110 §5.6.2 `token`.
+fn is_token(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+}
+
 /// Reads an HTTP head from the socket.
 pub(crate) async fn read_head<S>(socket: &mut S) -> Result<Head, TransportError>
 where
@@ -113,9 +163,11 @@ where
         if read == 0 {
             return Err(TransportError::Closed);
         }
+        // Only the bytes that could complete the terminator need searching again.
+        let from = buffer.len().saturating_sub(3);
         buffer.extend_from_slice(&chunk[..read]);
-        if let Some(index) = find_head_end(&buffer) {
-            break index;
+        if let Some(index) = find_head_end(&buffer[from..]) {
+            break from + index;
         }
         if buffer.len() > MAX_HEAD {
             return Err(TransportError::Configuration(
@@ -123,24 +175,7 @@ where
             ));
         }
     };
-
-    let text = String::from_utf8_lossy(&buffer[..end]);
-    let mut lines = text.split("\r\n");
-    let first = lines.next().unwrap_or_default();
-    let mut headers = Vec::new();
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        if let Some((name, value)) = line.split_once(':') {
-            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
-        }
-    }
-    Ok(Head {
-        target: first.to_owned(),
-        headers,
-        rest: buffer[end + 4..].to_vec(),
-    })
+    Ok(Head::parse(&buffer[..end], buffer[end + 4..].to_vec()))
 }
 
 fn find_head_end(buffer: &[u8]) -> Option<usize> {
@@ -154,11 +189,40 @@ fn find_head_end(buffer: &[u8]) -> Option<usize> {
 /// What a client asked for.
 #[derive(Debug)]
 pub(crate) struct UpgradeRequest {
+    pub(crate) method: String,
     pub(crate) path: String,
+    /// `(major, minor)`, or `None` when the request line is malformed.
+    http: Option<(u32, u32)>,
     pub(crate) head: Head,
 }
 
 impl UpgradeRequest {
+    /// Splits the request line of `head` (RFC 9112 §3: `method SP request-target SP
+    /// HTTP-version`).
+    pub(crate) fn new(head: Head) -> Self {
+        let mut parts = head.start_line.split(' ');
+        let (method, path, version) = (parts.next(), parts.next(), parts.next());
+        let well_formed = parts.next().is_none();
+        let http = version
+            .filter(|_| well_formed)
+            .and_then(|version| version.strip_prefix("HTTP/"))
+            .and_then(|version| version.split_once('.'))
+            .and_then(|(major, minor)| {
+                let digit = |text: &str| {
+                    (text.len() == 1)
+                        .then(|| text.parse::<u32>().ok())
+                        .flatten()
+                };
+                Some((digit(major)?, digit(minor)?))
+            });
+        Self {
+            method: method.unwrap_or_default().to_owned(),
+            path: path.unwrap_or_default().to_owned(),
+            http,
+            head,
+        }
+    }
+
     pub(crate) fn header(&self, name: &str) -> Option<&str> {
         self.head.header(name)
     }
@@ -196,71 +260,125 @@ impl UpgradeRequest {
         self.upgrade_defect().is_none()
     }
 
-    /// The `Sec-WebSocket-Key` the response has to hash, when the request carried one.
-    pub(crate) fn websocket_key(&self) -> Option<&str> {
-        self.head.header("sec-websocket-key")
+    /// The `Sec-WebSocket-Key` the response has to hash. Valid once
+    /// [`upgrade_defect`](Self::upgrade_defect) returned `None`.
+    pub(crate) fn websocket_key(&self) -> &str {
+        self.head.header("sec-websocket-key").unwrap_or_default()
     }
 
-    /// What is wrong with this upgrade request, if anything.
+    /// The first rule this upgrade request breaks, if any.
     ///
-    /// RFC 6455 §4.2.1 lists the four things a request must carry; §4.4 says a server that
-    /// does not speak the client's version answers **426** with its own
-    /// `Sec-WebSocket-Version`. Closing the socket instead leaves the other end with a
-    /// connection reset and no diagnosis.
+    /// RFC 6455 §4.2.1: a request that does not match "MUST" be answered with an HTTP error;
+    /// §4.4: an unsupported `Sec-WebSocket-Version` gets 426 naming ours. RFC 9112 §3.2 and
+    /// §5.1 add `Host` and the field-line syntax — what a front proxy and this server must
+    /// read identically, or a request can be smuggled past the proxy.
     pub(crate) fn upgrade_defect(&self) -> Option<UpgradeDefect> {
+        let Some(http) = self
+            .http
+            .filter(|_| !self.head.malformed && !self.path.is_empty())
+        else {
+            return Some(UpgradeDefect::MalformedRequest);
+        };
+        // RFC 9110 §9.1: the method token is case-sensitive.
+        if self.method != "GET" {
+            return Some(UpgradeDefect::MethodNotAllowed);
+        }
+        if http < (1, 1) {
+            return Some(UpgradeDefect::HttpVersion);
+        }
         if !self.head.header_lists("upgrade", "websocket")
             || !self.head.header_lists("connection", "upgrade")
         {
             return Some(UpgradeDefect::NotAnUpgrade);
         }
-        match self.head.header("sec-websocket-version") {
-            Some("13") => {}
-            _ => return Some(UpgradeDefect::UnsupportedVersion),
+        if self.head.header("sec-websocket-version") != Some("13") {
+            return Some(UpgradeDefect::UnsupportedVersion);
         }
-        if self.head.header("sec-websocket-key").is_none() {
-            return Some(UpgradeDefect::MissingKey);
+        // §11.3.1: the key "MUST NOT appear more than once".
+        if self.head.header_count("sec-websocket-key") != 1 || !is_valid_key(self.websocket_key()) {
+            return Some(UpgradeDefect::InvalidKey);
+        }
+        if self.head.header_count("host") != 1 || self.header("host") == Some("") {
+            return Some(UpgradeDefect::InvalidHost);
         }
         None
     }
 }
 
-/// Why an upgrade request was refused, and with which status.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UpgradeDefect {
-    /// No `Upgrade: websocket` / `Connection: Upgrade`.
+/// RFC 6455 §4.2.1 item 5: base64 (RFC 4648 §4, canonical padding) that "when decoded, is 16
+/// bytes in length". Decoded on the stack; 18 bytes is what 24 characters can hold.
+fn is_valid_key(key: &str) -> bool {
+    let mut decoded = [0u8; 18];
+    B64.decode_slice(key, &mut decoded) == Ok(16)
+}
+
+/// Why an upgrade request was refused.
+///
+/// Carries no bytes of the request, so it is safe to log as is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum UpgradeDefect {
+    /// The request line is not `method SP target SP HTTP/x.y`, or a header line is malformed:
+    /// whitespace before the colon, a folded line, no colon (RFC 9112 §3, §5.1, §5.2). `400`.
+    MalformedRequest,
+    /// The method is not `GET`. `405` with `Allow: GET`.
+    MethodNotAllowed,
+    /// Below HTTP/1.1 (RFC 6455 §4.2.1). `400`.
+    HttpVersion,
+    /// No `Upgrade: websocket` or no `Connection: Upgrade`. `400`.
     NotAnUpgrade,
-    /// `Sec-WebSocket-Version` is absent or is not 13.
+    /// `Sec-WebSocket-Version` is absent or not 13. `426` with `Sec-WebSocket-Version: 13`
+    /// (RFC 6455 §4.4).
     UnsupportedVersion,
-    /// `Sec-WebSocket-Key` is absent.
-    MissingKey,
+    /// `Sec-WebSocket-Key` is absent, repeated, or not base64 of 16 bytes. `400`.
+    InvalidKey,
+    /// `Host` is absent, empty or repeated (RFC 9112 §3.2). `400`.
+    InvalidHost,
 }
 
 impl UpgradeDefect {
-    /// The HTTP status and reason phrase to answer with.
-    pub(crate) const fn status(self) -> (u16, &'static str) {
+    /// The HTTP status the client is answered with.
+    #[must_use]
+    pub const fn status(self) -> u16 {
         match self {
-            // RFC 6455 §4.4: the server names the version it does speak.
-            UpgradeDefect::UnsupportedVersion => (426, "Upgrade Required"),
-            UpgradeDefect::NotAnUpgrade | UpgradeDefect::MissingKey => (400, "Bad Request"),
+            Self::MethodNotAllowed => 405,
+            Self::UnsupportedVersion => 426,
+            _ => 400,
+        }
+    }
+
+    /// The reason phrase for [`status`](Self::status).
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::MethodNotAllowed => "Method Not Allowed",
+            Self::UnsupportedVersion => "Upgrade Required",
+            _ => "Bad Request",
         }
     }
 }
 
-/// Reads and validates a client's upgrade request.
+impl fmt::Display for UpgradeDefect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::MalformedRequest => "malformed request line or header line",
+            Self::MethodNotAllowed => "method is not GET",
+            Self::HttpVersion => "HTTP version below 1.1",
+            Self::NotAnUpgrade => "no Upgrade: websocket / Connection: Upgrade",
+            Self::UnsupportedVersion => "Sec-WebSocket-Version is not 13",
+            Self::InvalidKey => "Sec-WebSocket-Key is absent, repeated or not 16 bytes",
+            Self::InvalidHost => "Host is absent, empty or repeated",
+        })
+    }
+}
+
+/// Reads a client's upgrade request. Whether it is acceptable is
+/// [`UpgradeRequest::upgrade_defect`]'s decision, so that every refusal gets a status.
 pub(crate) async fn read_request<S>(socket: &mut S) -> Result<UpgradeRequest, TransportError>
 where
     S: AsyncRead + Unpin,
 {
-    let head = read_head(socket).await?;
-    let mut parts = head.target.split_whitespace();
-    let method = parts.next().unwrap_or_default().to_owned();
-    let path = parts.next().unwrap_or_default().to_owned();
-    if !method.eq_ignore_ascii_case("GET") {
-        return Err(TransportError::Configuration(format!(
-            "unexpected method {method}"
-        )));
-    }
-    Ok(UpgradeRequest { path, head })
+    Ok(UpgradeRequest::new(read_head(socket).await?))
 }
 
 /// Writes the `101 Switching Protocols` response.
@@ -299,7 +417,8 @@ where
     Ok(())
 }
 
-/// Writes a refusal — 401 for bad credentials, 404 for an unknown identity.
+/// Writes a refusal: an [`UpgradeDefect`]'s status, 401 for bad credentials, 404 for an
+/// unknown identity, 503 at capacity.
 pub(crate) async fn write_refusal<S>(
     socket: &mut S,
     status: u16,
@@ -310,6 +429,8 @@ where
 {
     let challenge = match status {
         401 => "WWW-Authenticate: Basic realm=\"OCPP\", charset=\"UTF-8\"\r\n",
+        // RFC 9110 §15.5.6: a 405 "MUST" carry `Allow`.
+        405 => "Allow: GET\r\n",
         // RFC 6455 §4.4: a 426 says which version the server does speak.
         426 => "Sec-WebSocket-Version: 13\r\n",
         _ => "",
@@ -381,7 +502,7 @@ where
 
     let response = read_head(socket).await?;
     let status = response
-        .target
+        .start_line
         .split_whitespace()
         .nth(1)
         .and_then(|code| code.parse::<u16>().ok())
@@ -480,7 +601,7 @@ pub(crate) fn percent_encode(text: &str) -> String {
 
 impl fmt::Display for UpgradeRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "GET {}", self.path)
+        write!(f, "{} {}", self.method, self.path)
     }
 }
 
@@ -488,29 +609,33 @@ impl fmt::Display for UpgradeRequest {
 mod tests {
     use super::*;
 
+    const VALID: &str = "GET /ocpp/CS-1 HTTP/1.1\r\nHost: csms.example\r\nUpgrade: websocket\r\n\
+                         Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+                         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==";
+
+    /// Parses a request head given without its terminating blank line.
+    fn parse(head: &str) -> UpgradeRequest {
+        UpgradeRequest::new(Head::parse(head.as_bytes(), Vec::new()))
+    }
+
+    /// A valid upgrade to `path` with `extra` header lines appended.
     fn request(path: &str, extra: &[(&str, &str)]) -> UpgradeRequest {
-        let mut headers = vec![
-            ("upgrade".into(), "websocket".into()),
-            ("connection".into(), "Upgrade".into()),
-            ("sec-websocket-version".into(), "13".into()),
-            (
-                "sec-websocket-key".into(),
-                "dGhlIHNhbXBsZSBub25jZQ==".into(),
-            ),
-        ];
-        headers.extend(
-            extra
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned())),
-        );
-        UpgradeRequest {
-            path: path.into(),
-            head: Head {
-                target: String::new(),
-                headers,
-                rest: Vec::new(),
-            },
+        use std::fmt::Write as _;
+        let mut head = VALID.replace("/ocpp/CS-1", path);
+        for (name, value) in extra {
+            let _ = write!(head, "\r\n{name}: {value}");
         }
+        parse(&head)
+    }
+
+    /// `VALID` with the line starting `name:` replaced by `line` (dropped when empty).
+    fn with_line(name: &str, line: &str) -> UpgradeRequest {
+        let head: Vec<&str> = VALID
+            .split("\r\n")
+            .map(|l| if l.starts_with(name) { line } else { l })
+            .filter(|l| !l.is_empty())
+            .collect();
+        parse(&head.join("\r\n"))
     }
 
     #[test]
@@ -572,53 +697,155 @@ mod tests {
     #[test]
     fn upgrade_headers_are_checked_as_comma_separated_lists() {
         // Browsers and proxies send `Connection: keep-alive, Upgrade`.
-        let request = request("/ocpp/CS-1", &[("connection", "keep-alive, Upgrade")]);
-        assert!(request.is_websocket_upgrade());
+        assert!(with_line("Connection", "Connection: keep-alive, Upgrade").is_websocket_upgrade());
+        assert!(with_line("Upgrade", "upgrade: WebSocket").is_websocket_upgrade());
+    }
 
-        let mut broken = request;
-        broken
-            .head
-            .headers
-            .retain(|(name, _)| name != "sec-websocket-key");
-        assert!(!broken.is_websocket_upgrade());
+    fn defect(request: &UpgradeRequest) -> Option<(UpgradeDefect, u16)> {
+        request
+            .upgrade_defect()
+            .map(|defect| (defect, defect.status()))
     }
 
     /// RFC 6455 §4.2.1 and §4.4: a server that refuses an upgrade says *why*, with a status.
-    /// Dropping the socket leaves an operator with a connection reset and no diagnosis.
     #[test]
-    fn a_malformed_upgrade_names_its_defect_and_its_status() {
-        let mut wrong_version = request("/ocpp/CS-1", &[]);
-        wrong_version
-            .head
-            .headers
-            .retain(|(name, _)| name != "sec-websocket-version");
-        wrong_version
-            .head
-            .headers
-            .push(("sec-websocket-version".into(), "8".into()));
+    fn a_conforming_upgrade_has_no_defect() {
+        assert_eq!(parse(VALID).upgrade_defect(), None);
+        // "HTTP/1.1 or higher".
         assert_eq!(
-            wrong_version.upgrade_defect().map(UpgradeDefect::status),
-            Some((426, "Upgrade Required"))
+            parse(&VALID.replace("HTTP/1.1", "HTTP/1.2")).upgrade_defect(),
+            None
         );
+    }
 
-        let mut no_key = request("/ocpp/CS-1", &[]);
-        no_key
-            .head
-            .headers
-            .retain(|(name, _)| name != "sec-websocket-key");
+    #[test]
+    fn the_request_line_and_method_are_checked() {
+        use UpgradeDefect::{HttpVersion, MalformedRequest, MethodNotAllowed};
+        // hupe1980/ocpp-kit#20.
         assert_eq!(
-            no_key.upgrade_defect().map(UpgradeDefect::status),
-            Some((400, "Bad Request"))
+            defect(&parse(&VALID.replace("HTTP/1.1", "HTTP/1.0"))),
+            Some((HttpVersion, 400))
         );
-
-        let mut plain_get = request("/ocpp/CS-1", &[]);
-        plain_get.head.headers.retain(|(name, _)| name != "upgrade");
         assert_eq!(
-            plain_get.upgrade_defect().map(UpgradeDefect::status),
-            Some((400, "Bad Request"))
+            defect(&parse(&VALID.replace("HTTP/1.1", "HTTP/0.9"))),
+            Some((HttpVersion, 400))
         );
+        assert_eq!(
+            defect(&parse(&VALID.replacen("GET", "POST", 1))),
+            Some((MethodNotAllowed, 405))
+        );
+        // RFC 9110 §9.1: methods are case-sensitive.
+        assert_eq!(
+            defect(&parse(&VALID.replacen("GET", "get", 1))),
+            Some((MethodNotAllowed, 405))
+        );
+        for line in [
+            "GET /ocpp/CS-1",
+            "GET  /ocpp/CS-1 HTTP/1.1",
+            "GET /ocpp/CS-1 HTTP/1.1 extra",
+            "GET /ocpp/CS-1 HTTP/11",
+            "GET /ocpp/CS-1 http/1.1",
+            "GET /ocpp/CS-1 HTTP/1.10",
+        ] {
+            let head = VALID.replacen("GET /ocpp/CS-1 HTTP/1.1", line, 1);
+            assert_eq!(
+                defect(&parse(&head)),
+                Some((MalformedRequest, 400)),
+                "{line}"
+            );
+        }
+    }
 
-        assert_eq!(request("/ocpp/CS-1", &[]).upgrade_defect(), None);
+    /// RFC 9112 §5.1/§5.2: the field-line forms a front proxy may read differently.
+    #[test]
+    fn malformed_header_lines_are_refused() {
+        for line in [
+            "Host : csms.example",
+            "Host\t: csms.example",
+            " folded",
+            "\tfolded",
+            "no colon",
+            ": empty name",
+        ] {
+            let head = format!("{VALID}\r\n{line}");
+            assert_eq!(
+                defect(&parse(&head)),
+                Some((UpgradeDefect::MalformedRequest, 400)),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_key_must_be_16_bytes_of_padded_base64_exactly_once() {
+        use UpgradeDefect::InvalidKey;
+        for key in [
+            "",
+            "YWJj",                     // 3 bytes
+            "MDEyMzQ1Njc4OWFiY2RlZmc=", // 17 bytes
+            "dGhlIHNhbXBsZSBub25jZQ",   // unpadded
+            "dGhlIHNhbXBsZSBub25jZQ-_", // URL-safe alphabet
+            "dGhlIHNhbXBsZSBub25jZR==", // non-canonical trailing bits
+        ] {
+            let request = with_line("Sec-WebSocket-Key", &format!("Sec-WebSocket-Key: {key}"));
+            assert_eq!(defect(&request), Some((InvalidKey, 400)), "{key:?}");
+        }
+        assert_eq!(
+            defect(&with_line("Sec-WebSocket-Key", "")),
+            Some((InvalidKey, 400))
+        );
+        let twice = request(
+            "/ocpp/CS-1",
+            &[("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")],
+        );
+        assert_eq!(defect(&twice), Some((InvalidKey, 400)));
+    }
+
+    #[test]
+    fn host_must_appear_exactly_once() {
+        use UpgradeDefect::InvalidHost;
+        assert_eq!(defect(&with_line("Host", "")), Some((InvalidHost, 400)));
+        assert_eq!(
+            defect(&with_line("Host", "Host:")),
+            Some((InvalidHost, 400))
+        );
+        assert_eq!(
+            defect(&request("/ocpp/CS-1", &[("Host", "other")])),
+            Some((InvalidHost, 400))
+        );
+    }
+
+    #[test]
+    fn upgrade_and_version_headers_are_checked() {
+        assert_eq!(
+            defect(&with_line(
+                "Sec-WebSocket-Version",
+                "Sec-WebSocket-Version: 8"
+            )),
+            Some((UpgradeDefect::UnsupportedVersion, 426))
+        );
+        assert_eq!(
+            defect(&with_line("Upgrade", "")),
+            Some((UpgradeDefect::NotAnUpgrade, 400))
+        );
+    }
+
+    /// The defect is logged and shown to operators: it must never echo request bytes.
+    #[test]
+    fn a_defect_names_the_rule_without_echoing_the_request() {
+        let request = parse(&VALID.replacen("GET", "INJECTED\u{1b}[31m", 1));
+        let text = request.upgrade_defect().unwrap().to_string();
+        assert!(!text.contains("INJECTED"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_405_carries_allow() {
+        let mut out = Vec::new();
+        write_refusal(&mut out, 405, "Method Not Allowed")
+            .await
+            .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Allow: GET\r\n"), "{text}");
     }
 
     #[tokio::test]
@@ -667,7 +894,7 @@ mod tests {
         let answer: Vec<String> = answer.iter().map(|line| (*line).to_owned()).collect();
         let server = tokio::spawn(async move {
             let request = read_request(&mut server).await.unwrap();
-            let key = request.websocket_key().unwrap().to_owned();
+            let key = request.websocket_key().to_owned();
             let mut response = format!(
                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
                  Connection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\

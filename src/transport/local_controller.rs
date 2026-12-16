@@ -41,7 +41,7 @@ use super::connection::Keepalive;
 use super::stream::MaybeTls;
 use super::ws::WsError;
 use super::ws::handshake::{
-    ClientRequest, client_handshake, read_request, write_accept, write_refusal,
+    ClientRequest, UpgradeRequest, client_handshake, read_request, write_accept, write_refusal,
 };
 use super::ws::{
     CloseCode, CloseFrame, Config as WsConfig, Message, Role as WsRole, WebSocket, WsCodec,
@@ -140,6 +140,8 @@ pub struct LocalControllerBuilder {
     #[cfg(feature = "compression")]
     compression: bool,
     connect_timeout: Duration,
+    handshake_timeout: Duration,
+    max_pending_handshakes: usize,
     keepalive: Keepalive,
 }
 
@@ -161,6 +163,8 @@ impl Default for LocalControllerBuilder {
             #[cfg(feature = "compression")]
             compression: true,
             connect_timeout: Duration::from_secs(20),
+            handshake_timeout: Duration::from_secs(15),
+            max_pending_handshakes: 512,
             keepalive: Keepalive::default(),
         }
     }
@@ -237,6 +241,25 @@ impl LocalControllerBuilder {
         self
     }
 
+    /// How many station connections may be in the TLS or HTTP handshake at once. 512 by
+    /// default.
+    ///
+    /// Further connections wait in the kernel's accept queue, so a peer that opens sockets
+    /// and says nothing cannot exhaust the Local Controller's tasks.
+    #[must_use]
+    pub fn max_pending_handshakes(mut self, max: usize) -> Self {
+        self.max_pending_handshakes = max.max(1);
+        self
+    }
+
+    /// How long a station connection may take from `accept` to a complete upgrade request,
+    /// TLS included. 15 s by default. The northbound connect has its own timeout.
+    #[must_use]
+    pub fn handshake_timeout(mut self, timeout: Duration) -> Self {
+        self.handshake_timeout = timeout;
+        self
+    }
+
     /// Restricts the versions offered northbound.
     ///
     /// By default the Local Controller offers exactly what the station offered, so the CSMS
@@ -269,6 +292,8 @@ impl LocalControllerBuilder {
             #[cfg(feature = "compression")]
             compression: self.compression,
             connect_timeout: self.connect_timeout,
+            handshakes: Arc::new(tokio::sync::Semaphore::new(self.max_pending_handshakes)),
+            handshake_timeout: self.handshake_timeout,
             keepalive: self.keepalive,
         })
     }
@@ -289,6 +314,8 @@ pub struct LocalController {
     #[cfg(feature = "compression")]
     compression: bool,
     connect_timeout: Duration,
+    handshake_timeout: Duration,
+    handshakes: Arc<tokio::sync::Semaphore>,
     keepalive: Keepalive,
 }
 
@@ -310,9 +337,30 @@ impl LocalController {
         let controller = Arc::new(self);
         loop {
             let (stream, remote) = listener.accept().await?;
+            // Admission control before the task, as the CSMS does: a flood of silent sockets
+            // waits in the kernel's accept queue, not in tasks of ours.
+            let Ok(permit) = controller.handshakes.clone().acquire_owned().await else {
+                continue;
+            };
             let controller = controller.clone();
             tokio::spawn(async move {
-                if let Err(error) = controller.attach(stream, remote).await {
+                let received = tokio::time::timeout(
+                    controller.handshake_timeout,
+                    controller.receive(stream, remote),
+                )
+                .await;
+                drop(permit);
+                let outcome = match received {
+                    Ok(Ok(Some((south, request, identity)))) => {
+                        controller.attach(south, request, identity, remote).await
+                    }
+                    Ok(Ok(None) | Err(TransportError::Closed)) => Ok(()),
+                    Ok(Err(error)) => Err(error),
+                    Err(_) => Err(TransportError::Configuration(
+                        "the station's handshake timed out".into(),
+                    )),
+                };
+                if let Err(error) = outcome {
                     #[cfg(feature = "tracing")]
                     tracing::debug!(%remote, %error, "station connection ended");
                     let _ = (error, remote);
@@ -321,28 +369,45 @@ impl LocalController {
         }
     }
 
-    /// Accepts one station, opens the matching CSMS connection, and relays until either
-    /// side goes away.
-    async fn attach(
-        self: Arc<Self>,
+    /// The part of a station connection the station controls: TLS and the upgrade request.
+    /// `None` when the request was refused.
+    async fn receive(
+        &self,
         stream: TcpStream,
         remote: SocketAddr,
-    ) -> Result<(), TransportError> {
+    ) -> Result<Option<(MaybeTls, UpgradeRequest, Identity)>, TransportError> {
         stream.set_nodelay(true)?;
         let mut south = self.wrap_server(stream).await?;
         let request = read_request(&mut south).await?;
-        // RFC 6455 §4.2.1 / §4.4 — the same courtesy the CSMS extends: say what was wrong
-        // instead of resetting the connection.
-        if let Some(defect) = request.upgrade_defect() {
-            let (status, reason) = defect.status();
-            let _ = write_refusal(&mut south, status, reason).await;
-            return Ok(());
-        }
-        let Some(identity) = request.identity() else {
-            let _ = write_refusal(&mut south, 400, "Bad Request").await;
-            return Ok(());
+        // RFC 6455 §4.2.1 / §4.4 — the same rules and answers as the CSMS.
+        let refusal = match (request.upgrade_defect(), request.identity()) {
+            (None, Some(identity)) => return Ok(Some((south, request, identity))),
+            (Some(defect), _) => {
+                #[cfg(feature = "tracing")]
+                tracing::debug!(%remote, %defect, "upgrade refused");
+                (defect.status(), defect.reason())
+            }
+            (None, None) => {
+                #[cfg(feature = "tracing")]
+                tracing::debug!(%remote, "upgrade refused: no Charging Station identity in the path");
+                (400, "Bad Request")
+            }
         };
+        let _ = remote;
+        let _ = write_refusal(&mut south, refusal.0, refusal.1).await;
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut south).await;
+        Ok(None)
+    }
 
+    /// Opens the CSMS connection matching an accepted station, and relays until either side
+    /// goes away.
+    async fn attach(
+        self: Arc<Self>,
+        mut south: MaybeTls,
+        request: UpgradeRequest,
+        identity: Identity,
+        remote: SocketAddr,
+    ) -> Result<(), TransportError> {
         let offered = Subprotocol::new(request.subprotocols());
         let northbound_offer = match &self.versions {
             Some(limit) => Subprotocol::new(
@@ -393,7 +458,7 @@ impl LocalController {
 
         write_accept(
             &mut south,
-            request.websocket_key().unwrap_or_default(),
+            request.websocket_key(),
             Some(version.subprotocol()),
             extensions.as_deref(),
         )

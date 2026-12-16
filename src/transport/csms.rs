@@ -35,7 +35,7 @@ use super::connection::{
 };
 use super::security::{Credentials, SecurityProfile};
 use super::stream::MaybeTls;
-use super::ws::handshake::{read_request, write_accept, write_refusal};
+use super::ws::handshake::{UpgradeDefect, read_request, write_accept, write_refusal};
 use super::ws::{
     CloseCode, CloseFrame, Config as WsConfig, Message, Role as WsRole, WebSocket, WsCodec,
 };
@@ -313,12 +313,9 @@ pub enum SessionEvent {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum Refusal {
-    /// Not a valid WebSocket upgrade (RFC 6455 §4.2.1): no `Upgrade`, no key, or a
-    /// `Sec-WebSocket-Version` other than 13.
-    BadUpgrade {
-        /// 400, or 426 for an unsupported WebSocket version (RFC 6455 §4.4).
-        status: u16,
-    },
+    /// Not an acceptable WebSocket upgrade (RFC 6455 §4.2.1, RFC 9112); the defect names the
+    /// rule and the status the client got.
+    BadUpgrade(UpgradeDefect),
     /// The path carries no usable Charging Station identity (Part 4 §3.1.1).
     NoIdentity,
     /// The Basic username is not the identity in the URL (A00.FR.204/207).
@@ -358,7 +355,7 @@ impl Refusal {
     #[must_use]
     pub const fn status(&self) -> Option<u16> {
         match self {
-            Self::BadUpgrade { status } => Some(*status),
+            Self::BadUpgrade(defect) => Some(defect.status()),
             Self::NoIdentity => Some(400),
             Self::UsernameMismatch | Self::Rejected => Some(401),
             Self::Unknown => Some(404),
@@ -381,7 +378,9 @@ impl core::fmt::Display for Refusal {
                 .join(", ")
         };
         match self {
-            Self::BadUpgrade { status } => write!(f, "not a WebSocket upgrade (HTTP {status})"),
+            Self::BadUpgrade(defect) => {
+                write!(f, "bad upgrade: {defect} (HTTP {})", defect.status())
+            }
             Self::NoIdentity => f.write_str("no Charging Station identity in the path"),
             Self::UsernameMismatch => {
                 f.write_str("the Basic username is not the identity in the URL")
@@ -839,12 +838,11 @@ impl Csms {
         // RFC 6455 §4.2.1 / §4.4 — answer a malformed upgrade rather than dropping the
         // socket, so an operator can see why.
         if let Some(defect) = request.upgrade_defect() {
-            let (status, phrase) = defect.status();
             self.refuse(
                 &mut socket,
                 request.identity(),
-                (status, phrase),
-                Refusal::BadUpgrade { status },
+                (defect.status(), defect.reason()),
+                Refusal::BadUpgrade(defect),
                 remote,
             )
             .await;
@@ -964,8 +962,7 @@ impl Csms {
                 (offered.contains(&pinned) && served.contains(&pinned)).then_some(pinned)
             }
         };
-        // Present: `upgrade_defect` refused the request above if it was not.
-        let key = request.websocket_key().unwrap_or_default().to_owned();
+        let key = request.websocket_key().to_owned();
 
         let Some(version) = selected else {
             // Part 4 §3.2 (2.1: §3.3): complete the handshake *without* the subprotocol

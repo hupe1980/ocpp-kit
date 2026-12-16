@@ -261,19 +261,21 @@ impl<'a> Frame<'a> {
             MessageTypeId::CallResult => (3, 3),
             MessageTypeId::CallError | MessageTypeId::CallResultError => (5, 3),
         };
+        // The id is read before the element count is checked: a short frame whose id is
+        // readable is answered with that id. "-1" is only for an id that "cannot be read"
+        // (Part 4 §4.2.3); a peer never correlates it and waits for its timeout.
+        let id = string_at(&elements, 1)
+            .filter(|id| !id.is_empty())
+            .map(|id| MessageId::from_wire(&id));
         if elements.len() < minimum {
             return Err(FrameError::WrongArity {
                 message_type,
                 found: elements.len(),
                 expected: arity,
+                id,
             });
         }
-
-        let id = string_at(&elements, 1).ok_or(FrameError::UnreadableMessageId { message_type })?;
-        if id.is_empty() {
-            return Err(FrameError::UnreadableMessageId { message_type });
-        }
-        let id = MessageId::from_wire(&id);
+        let id = id.ok_or(FrameError::UnreadableMessageId { message_type })?;
 
         Ok(match message_type {
             MessageTypeId::Call | MessageTypeId::Send => {
@@ -423,6 +425,8 @@ pub enum FrameError {
         found: usize,
         /// How many it needed.
         expected: usize,
+        /// The `MessageId`, when it could be read; the answer quotes it.
+        id: Option<MessageId>,
     },
     /// A message type number outside 2–6.
     ///
@@ -441,7 +445,7 @@ pub enum FrameError {
     },
     /// The `MessageId` element is missing, empty, or not a JSON string.
     ///
-    /// 2.x answers with id `"-1"` (Part 4 §4.1.1); the message type decides *which* answer,
+    /// 2.x answers with id `"-1"` (Part 4 §4.2.3); the message type decides *which* answer,
     /// so it is kept even though the id could not be read.
     UnreadableMessageId {
         /// The message type that was read.
@@ -539,13 +543,14 @@ impl FrameError {
         }
     }
 
-    /// The id to use in the answer. `"-1"` when the incoming id could not be read.
+    /// The id to use in the answer: the incoming one whenever it could be read, `"-1"`
+    /// otherwise (Part 4 §4.2.3).
     #[must_use]
     pub fn reply_id(&self) -> MessageId {
         match self {
-            FrameError::UnreadableAction { id } | FrameError::UnreadableErrorCode { id } => {
-                id.clone()
-            }
+            FrameError::UnreadableAction { id }
+            | FrameError::UnreadableErrorCode { id }
+            | FrameError::WrongArity { id: Some(id), .. } => id.clone(),
             _ => MessageId::unreadable(),
         }
     }
@@ -559,6 +564,7 @@ impl fmt::Display for FrameError {
                 message_type,
                 found,
                 expected,
+                ..
             } => {
                 write!(f, "{message_type} needs {expected} elements, got {found}")
             }

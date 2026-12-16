@@ -91,6 +91,28 @@ fn unreadable_message_id_is_answered_with_minus_one() {
     );
 }
 
+/// hupe1980/ocpp-kit#20: a frame that is short of elements but whose id is readable is answered
+/// with that id. "-1" is only for an id that "cannot be read" (Part 4 §4.2.3; 1.6J §4.2.3
+/// requires the `CallError` to carry "the exact same id").
+#[test]
+fn a_short_frame_with_a_readable_id_is_answered_with_that_id() {
+    for version in [Version::V1_6, Version::V2_0_1, Version::V2_1] {
+        let error = Frame::parse(r#"[2,"id-1","Heartbeat"]"#, version).unwrap_err();
+        assert!(
+            matches!(&error, FrameError::WrongArity { found: 3, expected: 4, id: Some(id), .. } if id.as_str() == "id-1"),
+            "{error:?}"
+        );
+        assert_eq!(error.reply_id().as_str(), "id-1");
+        assert_eq!(error.error_code(), ErrorCode::RpcFrameworkError);
+    }
+    let error = Frame::parse(r#"[3,"id-2"]"#, Version::V2_1).unwrap_err();
+    assert_eq!(error.reply_id().as_str(), "id-2");
+    for text in [r#"[2,7,"Heartbeat"]"#, r#"[2,"","Heartbeat"]"#, "[2]"] {
+        let error = Frame::parse(text, Version::V2_1).unwrap_err();
+        assert_eq!(error.reply_id().as_str(), "-1", "{text}");
+    }
+}
+
 #[test]
 fn malformed_frames_are_rpc_framework_errors() {
     for text in [

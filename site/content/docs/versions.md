@@ -15,12 +15,12 @@ of them. This page is the list, with where each one lives in the code.
 | Subprotocol | `ocpp1.6` | `ocpp2.0.1` | `ocpp2.1` | `Version::subprotocol` |
 | Message types | 2, 3, 4 | 2, 3, 4 | + 5 `CALLRESULTERROR`, 6 `SEND` | `MessageTypeId::is_defined_in` |
 | Unknown message type number | ignore the message (§4.1.3) | ignore the message (§4.1; §4.4's answer removed by the edition 4 errata) | ignore the message (§4.1) | `FrameError::is_ignorable` |
-| Unreadable `MessageId` | no rule | answer with id `"-1"` | answer with id `"-1"` | `MessageId::unreadable` |
+| Unreadable `MessageId` | no rule | answer with id `"-1"` | answer with id `"-1"` | `FrameError::reply_id` |
 | One outstanding `CALL` | `SHOULD NOT` | `SHALL NOT` | `SHALL NOT` | `InboundConcurrency` |
 | `SEND` exempt from that rule | – | – | yes (§4.2.4) | `Engine::pump` |
 
-The 2.0.1 → 2.1 change in §4.4 is easy to miss: 2.0.1 requires an *answer* to an unknown
-message type, and 2.1 changed it back to silence.
+Easy to miss: 2.0.1 as first published *answered* an unknown message type (§4.4); its
+edition 4 errata removed that, so all three versions now stay silent.
 
 ## Error codes
 
