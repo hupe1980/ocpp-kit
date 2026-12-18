@@ -150,8 +150,12 @@ the *path*. A peer could then connect as `/ocpp/CS-VICTIM` with
 — what A00.FR.313 / A00.FR.416 and A00.FR.320 / A00.FR.423 require. Nothing in this crate can
 configure it back below that line. The crypto provider is `aws-lc-rs`, chosen explicitly rather
 than taken from the process-wide default, so a host application that installs a different one
-cannot silently change the cipher suites. TLS 1.3 prefers the hybrid post-quantum key exchange
-`X25519MLKEM768` and falls back to classical groups.
+cannot silently change the cipher suites.
+
+TLS 1.3 offers the post-quantum hybrid `X25519MLKEM768` first, against traffic recorded now
+to be decrypted later, and falls back to classical groups for peers without it. A test pins the
+order by reading the first key share of a real ClientHello. A configuration passed to
+`from_config` keeps its own provider and order.
 
 For profile 3 the CSMS receives the verified end-entity certificate as
 `Credentials::ClientCertificate`, so it can bind the certificate to the identity in the URL —
@@ -309,3 +313,9 @@ adds a software implementation for the common case.
   carries 15118's messages opaquely, as the specification does.
 * It does not manage a certificate store. `InstallCertificate`, `GetInstalledCertificateIds`
   and `DeleteCertificate` are typed and dispatched; deciding what to trust is your policy.
+
+## Reporting a vulnerability
+
+Privately, through GitHub's private vulnerability reporting for the repository — see
+[`SECURITY.md`](https://github.com/hupe1980/ocpp-kit/blob/main/SECURITY.md), which also holds
+the threat model in one table.

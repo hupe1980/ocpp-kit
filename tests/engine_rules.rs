@@ -1982,3 +1982,95 @@ fn without_a_rate_nothing_is_refused() {
         assert_eq!(recorder.requests().len(), 1);
     }
 }
+
+// ---------------------------------------------------------------------------
+// A malformed call never ends the session
+// ---------------------------------------------------------------------------
+
+/// The engine of `role` in `version`, connected.
+fn connected(role: Role, version: Version) -> Engine<MemStore> {
+    let mut engine =
+        Engine::new(EngineConfig::new(role, version).with_heartbeat(HeartbeatPolicy::Manual));
+    engine.handle(NOW, Input::Connected { version });
+    let _ = engine.drain();
+    engine
+}
+
+/// A CALL whose action is an array, an object, a number or `null`, or is nested deeply, is
+/// answered with the version's CALLERROR, carrying the id that was sent (OCPP-J 1.6 §4.2.3,
+/// 2.x Part 4 §4.2.3: `RpcFrameworkError`, `GenericError` on 1.6), and nothing closes.
+#[test]
+fn a_malformed_action_is_answered_with_the_sent_id_and_the_session_stays_open() {
+    let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+    for version in [Version::V1_6, Version::V2_0_1, Version::V2_1] {
+        let expected = if version == Version::V1_6 {
+            "GenericError"
+        } else {
+            "RpcFrameworkError"
+        };
+        for role in [Role::ChargingStation, Role::Csms] {
+            let mut engine = connected(role, version);
+            for (id, action) in [
+                ("m-array", r#"["Heartbeat"]"#),
+                ("m-object", r#"{"x":1}"#),
+                ("m-number", "42"),
+                ("m-bool", "true"),
+                ("m-null", "null"),
+                ("m-deep", deep.as_str()),
+            ] {
+                let frame = format!(r#"[2,"{id}",{action},{{}}]"#);
+                engine.handle(NOW, Input::Received(&frame));
+                let outputs = engine.drain();
+                let sent: Vec<&String> = outputs
+                    .iter()
+                    .filter_map(|o| match o {
+                        Output::Transmit(frame) => Some(frame),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(sent.len(), 1, "{version} {role:?} {id}: {outputs:?}");
+                let answer: serde_json::Value = serde_json::from_str(sent[0]).unwrap();
+                assert_eq!(answer[0], 4, "{version} {role:?} {id}: a CALLERROR");
+                assert_eq!(answer[1], id, "{version} {role:?}: the sent id");
+                assert_eq!(answer[2], expected, "{version} {role:?} {id}");
+                assert!(
+                    !outputs.iter().any(|o| matches!(o, Output::Close(_))),
+                    "{version} {role:?} {id}: nothing closes"
+                );
+            }
+        }
+    }
+}
+
+/// A payload nested 100 000 levels deep neither panics nor overflows the stack, and the next
+/// call is handled as usual.
+#[test]
+fn a_deeply_nested_payload_does_not_end_the_session() {
+    let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+    for version in [Version::V1_6, Version::V2_0_1, Version::V2_1] {
+        for role in [Role::ChargingStation, Role::Csms] {
+            let mut engine = connected(role, version);
+            engine.handle(
+                NOW,
+                Input::Received(&format!(r#"[2,"d-1","Heartbeat",{deep}]"#)),
+            );
+            let outputs = engine.drain();
+            assert!(
+                !outputs.iter().any(|o| matches!(o, Output::Close(_))),
+                "{version} {role:?}"
+            );
+            // The next call still arrives: a CSMS gets the request, a station refuses the
+            // wrong direction — either way an answer, not a dead session.
+            engine.handle(NOW, Input::Received(r#"[2,"after","Heartbeat",{}]"#));
+            let after = engine.drain();
+            assert!(
+                after.iter().any(|o| match o {
+                    Output::Transmit(frame) => frame.contains("\"after\""),
+                    Output::Request(request) => request.id.as_str() == "after",
+                    _ => false,
+                }),
+                "{version} {role:?}: {after:?}"
+            );
+        }
+    }
+}

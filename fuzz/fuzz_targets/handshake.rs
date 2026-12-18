@@ -1,14 +1,7 @@
-//! The upgrade-request parser must never panic on hostile input, and must refuse with one of
-//! the three statuses the server answers with.
+//! Upgrade-request validation never panics, is deterministic, and refuses only with 400, 405 or 426.
+//!
+//! The property lives in `ocpp_kit::testkit::properties::handshake`, which `tests/fuzz_regressions.rs`
+//! also runs on stable over the corpus and every recorded crash.
 #![no_main]
 
-use libfuzzer_sys::fuzz_target;
-use ocpp_kit::transport::ws_fuzz::upgrade_defect;
-
-fuzz_target!(|data: &[u8]| {
-    let defect = upgrade_defect(data);
-    if let Some(defect) = defect {
-        assert!(matches!(defect.status(), 400 | 405 | 426), "{defect:?}");
-    }
-    assert_eq!(defect, upgrade_defect(data), "parsing must be deterministic");
-});
+libfuzzer_sys::fuzz_target!(|data: &[u8]| ocpp_kit::testkit::properties::handshake(data));

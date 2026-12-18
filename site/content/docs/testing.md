@@ -1,6 +1,6 @@
 +++
 title = "Testing and conformance"
-description = "9288 schema-generated round trips, simulated-time protocol rule tests, randomised properties, four fuzz targets, and WebSocket interop against an independent implementation."
+description = "9288 schema-generated round trips, simulated-time protocol rule tests, randomised properties, six fuzz targets run in CI, a seeded message generator, and WebSocket interop against an independent implementation."
 weight = 120
 +++
 
@@ -108,14 +108,27 @@ and the 2.0.1-versus-2.1 difference in what an unknown message type deserves.
 
 ## Fuzzing
 
-Four `cargo fuzz` targets, over the parsers that face hostile input:
+Six `cargo fuzz` targets, over the parsers that face hostile input. Each covers OCPP 1.6, 2.0.1
+and 2.1, and each runs for 60 seconds on every push and pull request:
 
 | Target | Property |
 |---|---|
 | `frame` | the OCPP-J parser never panics, and anything it parses re-serializes and re-parses to the same frame |
-| `payload` | payload decoding never panics under any policy, and the types are closed under their own serialization |
-| `engine` | the engine survives arbitrary peer input and only ever emits frames it can parse itself |
+| `payload` | decoding never panics under any policy, and whatever it accepts is a fixed point: decoded again, it encodes to the same bytes |
+| `generated` | structure-aware: the input drives the generator; a generated message re-encodes byte-identically, and a mutation of it gets a deterministic verdict |
+| `engine` | the engine survives arbitrary peer input, in both roles, and only ever emits frames it can parse itself |
 | `websocket` | the WebSocket codec always terminates, never panics, and round-trips whatever it decodes |
+| `handshake` | the HTTP upgrade parser never panics, is deterministic, and refuses only with 400, 405 or 426 |
+
+`payload` also has a custom mutator that applies the generator's field-aware mutations (a
+string past its `maxLength`, an enum in the wrong case, an integer at `i64::MAX`, a removed
+member), so the fuzzer spends its time on values rather than on broken JSON.
+
+The properties live in `ocpp_kit::testkit::properties`. The stable test suite replays every
+corpus file and recorded crash through them, so a regression fails `cargo test`.
+
+`tests/generate.rs` checks thousands of generated payloads per run against the OCA schemas with
+an independent validator, and checks that the generator reaches the boundaries.
 
 ## Certification profiles
 
@@ -268,14 +281,49 @@ the wallbox reports is whole Wh, truncated the way a register counts: a sample a
 same instant carry the same value, and neither runs ahead of the energy delivered. 2.x registers
 stay exact decimals.
 
+**Messages from a seed.** `Gen` produces a schema-valid request or response for any action
+of any version, the same one for the same seed. It is generated code, emitted from the schemas
+alongside the types — no schema engine at run time — and it leans on the edges: a string is
+as often at its `minLength` or `maxLength` as anywhere between, characters include multi-byte
+UTF-8 and the JSON escapes, lists run from empty to full, and optional members come and go.
+
+```rust
+use ocpp_kit::Version;
+use ocpp_kit::testkit::{Gen, Generate, Verdict};
+use ocpp_kit::v2_0_1::AuthorizeRequest;
+
+let mut g = Gen::new(42);
+
+// Untyped: whatever the action, as JSON — what a fuzz harness or a simulator wants.
+let payload = g.request(Version::V2_1, "MeterValues").expect("a known action");
+
+// Typed: valid by construction.
+let request = AuthorizeRequest::generate(&mut g);
+
+// Hostile: one mutation, where it landed, and what a strict decoder answers.
+let hostile = g.hostile_request(Version::V2_0_1, "Authorize").expect("a known action");
+match &hostile.verdict {
+    Verdict::Valid => println!("{:?} at {} is still valid", hostile.mutation.kind, hostile.mutation.pointer),
+    Verdict::Invalid(error) => println!("answer {:?}: {error}", hostile.verdict.error_code()),
+}
+# let _ = (payload, request);
+```
+
+A hostile payload is the generator's message with exactly one change at `mutation.pointer`: a
+member removed, a value retyped or nulled, a string stretched past its maximum or emptied, an
+enum in the wrong case, a number at an extreme or given a fraction, an array grown, an unknown
+member, deep nesting. The verdict is what this crate's strict decoder makes of the result — a
+mutation is not always an error (a removed optional member is still valid), and the verdict
+says which. `ocpp generate --hostile` prints the same thing as JSON lines.
+
 ### What is deliberately not in it
 
-There is **no JSON Schema generator or validator**, though this crate has both and uses them
-on every action of every version. Once that check passes, a payload built out of the generated
-types is schema-conformant by construction — that is the whole point of having generated
-types. Shipping a schema engine, and two megabytes of embedded schemas with it, so downstream
-code could re-derive a guarantee the type system already gives it would be paying a real cost
-to answer a question nobody has.
+There is **no JSON Schema validator**. The test suite has one, and checks every type and every
+generated payload against the schemas with it; once that passes, a payload built from the
+generated types is schema-conformant by construction. Shipping a schema engine, and two
+megabytes of embedded schemas with it, so downstream code could re-derive a guarantee the type
+system already gives it would cost a lot to answer a question nobody has. `verdict` answers the
+one that matters at run time: what does a strict decoder make of these bytes?
 
 There is no scenario file format either. With `Sim`, a transcript is a handful of statements
 in a `#[test]` — which every tool already understands, and no

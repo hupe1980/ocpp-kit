@@ -11,6 +11,9 @@
 
 mod action;
 mod enums;
+#[cfg(feature = "testkit")]
+#[allow(clippy::unreadable_literal)]
+pub(crate) mod generate;
 mod messages;
 mod types;
 

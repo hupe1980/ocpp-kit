@@ -226,3 +226,44 @@ fn dispatch_unions_decode_by_action() {
     assert_eq!(error.kind, DecodeErrorKind::UnsupportedAction);
     assert_eq!(CallError::from(error).code, ErrorCode::NotSupported);
 }
+
+/// A member nested 100 000 levels deep neither panics nor overflows the stack (the test
+/// thread has 2 MiB) in any version's typed decoder. `strict()` skips an undefined member by
+/// design and skips it without descending, so it accepts; `pedantic()` reads the member and
+/// stops at `serde_json`'s 128-level recursion limit: a `Format` error, never a crash.
+#[test]
+fn a_hundred_thousand_levels_of_nesting_do_not_overflow_the_stack() {
+    use ocpp_kit::decode::{DecodeErrorKind, DecodeOptions};
+    let deep = format!(r#"{{"a":{}{}}}"#, "[".repeat(100_000), "]".repeat(100_000));
+    let payload = ocpp_kit::RawValue::from_string(deep).unwrap();
+    for options in [
+        DecodeOptions::strict(),
+        DecodeOptions::pedantic(),
+        DecodeOptions::lenient(),
+    ] {
+        let results = [
+            ocpp_kit::v1_6::transcode_request(
+                ocpp_kit::v1_6::Action::Heartbeat,
+                &payload,
+                &options,
+            ),
+            ocpp_kit::v2_0_1::transcode_request(
+                ocpp_kit::v2_0_1::Action::Heartbeat,
+                &payload,
+                &options,
+            ),
+            ocpp_kit::v2_1::transcode_request(
+                ocpp_kit::v2_1::Action::Heartbeat,
+                &payload,
+                &options,
+            ),
+        ];
+        if options == DecodeOptions::pedantic() {
+            for result in results {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind, DecodeErrorKind::Format);
+                assert!(error.reason.contains("recursion limit"), "{error:?}");
+            }
+        }
+    }
+}

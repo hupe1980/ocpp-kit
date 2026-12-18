@@ -233,6 +233,7 @@ fn codegen(check: bool) -> Result<()> {
             ("enums.rs", emit::enums(version, &model)),
             ("types.rs", emit::types(version, &model)),
             ("messages.rs", emit::messages(version, &model)),
+            ("generate.rs", emit::generate(version, &model)),
         ];
         for (name, contents) in files {
             let path = dir.join(name);

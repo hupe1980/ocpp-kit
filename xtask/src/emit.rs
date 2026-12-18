@@ -748,6 +748,147 @@ fn union(name: &str, doc: &str, msgs: &[&MessageDef], kase: Kase) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// generators (feature `testkit`)
+// ---------------------------------------------------------------------------
+
+/// Emits `generate.rs`: a `Generate` impl per struct and enum, and the per-action dispatch.
+///
+/// The bounds are the same `Constraints` the `Validate` impls above are emitted from, so a
+/// generated value cannot violate a check the decoder makes — and a generator that does is a
+/// bug here, caught by `tests/generate.rs` against the raw schemas.
+pub fn generate(version: VersionId, model: &VersionModel) -> String {
+    let mut out = preamble(&format!(
+        "Seeded generators of valid {} payloads (feature `testkit`).",
+        version.label()
+    ));
+    out.push_str("use alloc::boxed::Box;\n\n");
+    out.push_str("use serde_json::value::RawValue;\n\n");
+    out.push_str("use super::*;\n");
+    out.push_str("use crate::testkit::{Gen, Generate};\n\n");
+
+    for def in model.enums.values() {
+        let _ = writeln!(
+            out,
+            "impl Generate for {name} {{\n    fn generate(g: &mut Gen) -> Self {{\n        Self::from_wire(g.pick::<&str>(Self::VARIANTS))\n    }}\n}}\n",
+            name = def.name
+        );
+    }
+    for def in model.structs.values() {
+        out.push_str(&render_generate(def));
+    }
+    for msg in &model.messages {
+        out.push_str(&render_generate(&msg.request));
+        if let Some(response) = &msg.response {
+            out.push_str(&render_generate(response));
+        }
+    }
+
+    out.push_str("/// A valid request payload of `action`, as exact JSON.\n");
+    out.push_str("pub(crate) fn request(action: Action, g: &mut Gen) -> Box<RawValue> {\n    match action {\n");
+    for msg in &model.messages {
+        let _ = writeln!(
+            out,
+            "        Action::{} => g.json_of::<{}>(),",
+            msg.variant, msg.request.name
+        );
+    }
+    out.push_str("    }\n}\n\n");
+    out.push_str(
+        "/// A valid response payload of `action`, or `None` for a `SEND`, which has none.\n",
+    );
+    // One signature for every version, though only 2.1 has a `SEND`.
+    out.push_str("#[allow(clippy::unnecessary_wraps)]\n");
+    out.push_str("pub(crate) fn response(action: Action, g: &mut Gen) -> Option<Box<RawValue>> {\n    match action {\n");
+    for msg in &model.messages {
+        match &msg.response {
+            Some(response) => {
+                let _ = writeln!(
+                    out,
+                    "        Action::{} => Some(g.json_of::<{}>()),",
+                    msg.variant, response.name
+                );
+            }
+            None => {
+                let _ = writeln!(out, "        Action::{} => None,", msg.variant);
+            }
+        }
+    }
+    out.push_str("    }\n}\n");
+    out
+}
+
+fn render_generate(def: &StructDef) -> String {
+    let mut out = String::new();
+    let g = if def.fields.is_empty() { "_g" } else { "g" };
+    let _ = writeln!(
+        out,
+        "impl Generate for {} {{\n    fn generate({g}: &mut Gen) -> Self {{\n        Self {{",
+        def.name
+    );
+    for f in &def.fields {
+        let value = generate_expr(&f.typed);
+        if f.required {
+            let _ = writeln!(out, "            {}: {value},", f.rust);
+        } else {
+            let _ = writeln!(
+                out,
+                "            {}: g.option({}),",
+                f.rust,
+                closure(&value)
+            );
+        }
+    }
+    out.push_str("        }\n    }\n}\n\n");
+    out
+}
+
+/// The expression that draws one value of `t` from `g`, within its constraints.
+fn generate_expr(t: &Typed) -> String {
+    let c = &t.c;
+    let opt = |v: Option<u32>| v.map_or("None".to_string(), |n| format!("Some({n})"));
+    let opti = |v: Option<f64>| {
+        v.map_or("None".to_string(), |n| {
+            let (mantissa, scale) = crate::model::decimal_literal(n);
+            assert_eq!(scale, 0, "integer bound {n} has a fraction");
+            format!("Some({mantissa})")
+        })
+    };
+    let optd = |v: Option<f64>| {
+        v.map_or("None".to_string(), |n| {
+            let (mantissa, scale) = crate::model::decimal_literal(n);
+            format!("Some(crate::types::Decimal::new({mantissa}, {scale}))")
+        })
+    };
+    match &t.ty {
+        Ty::Bool => "g.bool()".into(),
+        Ty::Int => format!("g.int({}, {})", opti(c.minimum), opti(c.maximum)),
+        Ty::Decimal => format!("g.decimal({}, {})", optd(c.minimum), optd(c.maximum)),
+        Ty::Str => format!("g.string({}, {})", opt(c.min_length), opt(c.max_length)),
+        Ty::DateTime => "g.datetime()".into(),
+        Ty::AnyJson => "g.json()".into(),
+        Ty::Named(_) => "Generate::generate(g)".into(),
+        Ty::List(item) => format!(
+            "g.list({}, {}, {})",
+            opt(c.min_items),
+            opt(c.max_items),
+            closure(&generate_expr(item))
+        ),
+    }
+}
+
+/// `value` (an expression in `g`) as a function of `g`: the path itself when it is one call
+/// with nothing but `g`, so the output needs no `redundant_closure` allowance.
+fn closure(value: &str) -> String {
+    match value {
+        "Generate::generate(g)" => "Generate::generate".into(),
+        "g.bool()" => "Gen::bool".into(),
+        "g.datetime()" => "Gen::datetime".into(),
+        "g.json()" => "Gen::json".into(),
+        _ => format!("|g| {value}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // module root
 // ---------------------------------------------------------------------------
 
@@ -774,6 +915,9 @@ pub fn module(version: VersionId, model: &VersionModel) -> String {
          mod enums;\n\
          mod messages;\n\
          mod types;\n\
+         #[cfg(feature = \"testkit\")]\n\
+         #[allow(clippy::unreadable_literal)]\n\
+         pub(crate) mod generate;\n\
          \n\
          pub use action::{{\n\
          \x20   Action, CsRequest, CsResponse, CsmsRequest, CsmsResponse, transcode_request,\n\

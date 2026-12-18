@@ -121,6 +121,19 @@ assert!(csms.wait_for("BootNotification", Duration::from_secs(5)).await);
 # Ok(()) }
 ```
 
+Use `Gen` for schema-valid messages from a seed, and `Gen::mutate` for one that is a single,
+reported mutation away — with the error code a strict decoder answers.
+
+```rust
+# use ocpp_kit::Version;
+# use ocpp_kit::testkit::Gen;
+let mut g = Gen::new(7);
+let request = g.request(Version::V2_0_1, "BootNotification").expect("a known action");
+let hostile = g.hostile_request(Version::V2_0_1, "BootNotification").expect("a known action");
+println!("{:?} at {}: {:?}", hostile.mutation.kind, hostile.mutation.pointer, hostile.verdict.error_code());
+# let _ = request;
+```
+
 Use `Wallbox` and `Ev` to drive charging profiles on a simulated clock.
 
 ```rust
@@ -149,6 +162,8 @@ NotifyDERAlarm                       R                        CALL    CS  -> CSM
 
 $ ocpp replay capture.ocppcap --version 2.1     # validate a whole capture
 $ ocpp signed --key MzA1OTMwMTMw…                # read a signed meter value as a CSMS must
+$ ocpp generate --action MeterValues --seed 7   # a schema-valid payload, reproducible by seed
+$ ocpp generate --action Authorize --hostile    # …one mutation away, with the error it earns
 $ ocpp csms --bind 127.0.0.1:9000               # a mock CSMS
 $ ocpp station --url ws://… --identity CS-0001  # a mock charging station
 ```
@@ -164,7 +179,7 @@ $ ocpp station --url ws://… --identity CS-0001  # a mock charging station
 | `compression` | – | RFC 7692 `permessage-deflate`, which 2.1 requires of a CSMS |
 | `signed-messages` | – | JWS signed messages (Part 4 ch. 7) |
 | `getrandom` | – | Random `MessageId`s and `transactionId`s, which is what Part 4 §4.1.4 and E01.FR.08 need; implied by `tokio` |
-| `testkit` | – | A recorder for the sans-I/O engine, mock peers, and a simulated vehicle and wallbox, for your `[dev-dependencies]` |
+| `testkit` | – | A recorder for the sans-I/O engine, mock peers, a simulated vehicle and wallbox, and a seeded message generator and mutator, for your `[dev-dependencies]` |
 | `jws-es256` | – | A ready-made software ES256 signer and verifier |
 | `station`, `csms` | – | The L4 building blocks |
 | `tracing` | – | `tracing` spans and events in the transport |
@@ -174,6 +189,29 @@ $ ocpp station --url ws://… --identity CS-0001  # a mock charging station
 `ocpp_kit::standard` — the security events, standardized components and reason codes — and
 `ocpp_kit::metering` are always available: protocol knowledge, not machinery.
 
+## 🧪 Status
+
+Pre-1.0: the API can change between minor releases.
+
+**Tested:**
+
+* Every action of 1.6, 2.0.1 and 2.1 round-trips and passes an independent JSON-Schema
+  validator — and so does every payload the message generator produces.
+* Six fuzz targets, covering all three versions, run on every push.
+* A malformed call gets a `CALLERROR`; the session stays open.
+* The WebSocket layer interoperates with `tokio-tungstenite` in both directions.
+* TLS 1.3 offers `X25519MLKEM768` first, checked on a real ClientHello.
+* All 76 actions of the 2.0.1 certification profiles run as real exchanges over TCP.
+
+**Not yet:**
+
+* No OCA certification or OCTT run, and no independent security audit.
+* Interop with other OCPP implementations is tested externally against released versions
+  (issues such as [#20](https://github.com/hupe1980/ocpp-kit/issues/20) came from it), not on
+  every commit. Regressions from their traffic, EVerest's among them, are in the test suite.
+
+Vulnerabilities: see [`SECURITY.md`](SECURITY.md).
+
 ## 📖 Documentation
 
 * [The guide](https://hupe1980.github.io/ocpp-kit/docs/) — layer by layer, with the
@@ -182,6 +220,7 @@ $ ocpp station --url ws://… --identity CS-0001  # a mock charging station
 * [`SPEC_EDITIONS.md`](SPEC_EDITIONS.md) — exactly which editions and errata the generated
   code targets
 * [`CHANGELOG.md`](CHANGELOG.md)
+* [`SECURITY.md`](SECURITY.md) — reporting a vulnerability, and the threat model
 
 ## 🧑‍💻 Development
 

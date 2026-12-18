@@ -2376,3 +2376,48 @@ mod edge {
         ));
     }
 }
+
+/// Over a live connection: a CALL whose action is not a string, or which is nested deeply, is
+/// answered with `RpcFrameworkError` and the id that was sent, and the next `Heartbeat` is
+/// answered on the same socket.
+#[tokio::test]
+async fn a_malformed_call_is_answered_and_the_connection_stays_open() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message as RefMessage;
+
+    async fn answer(socket: &mut ReferenceSocket) -> String {
+        loop {
+            match socket.next().await {
+                Some(Ok(RefMessage::Text(answer))) => break answer.to_string(),
+                Some(Ok(_)) => {}
+                other => panic!("an answer, not {other:?}"),
+            }
+        }
+    }
+
+    let (port, _csms) = start_csms_with(|builder| builder).await;
+    let mut socket = reference_client(port, "CS-MALFORMED").await;
+    let deep = format!("{}{}", "[".repeat(10_000), "]".repeat(10_000));
+    for (id, action) in [
+        ("m1", r#"["Heartbeat"]"#),
+        ("m2", r#"{"x":1}"#),
+        ("m3", "null"),
+        ("m4", deep.as_str()),
+    ] {
+        socket
+            .send(RefMessage::text(format!(r#"[2,"{id}",{action},{{}}]"#)))
+            .await
+            .unwrap();
+        let reply = answer(&mut socket).await;
+        assert!(
+            reply.starts_with(&format!(r#"[4,"{id}","RpcFrameworkError""#)),
+            "{id}: {reply}"
+        );
+    }
+    socket
+        .send(RefMessage::text(r#"[2,"h1","Heartbeat",{}]"#))
+        .await
+        .unwrap();
+    let reply = answer(&mut socket).await;
+    assert!(reply.starts_with(r#"[3,"h1","#), "{reply}");
+}

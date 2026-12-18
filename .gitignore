@@ -48,3 +48,7 @@ site/public/
 /specs/
 /.specify/
 /.claude/
+
+# Reports back to the umbrella and bug reports / feature requests for external crates, kept
+# local until they are filed or resolved.
+/FEEDBACK_*.md

@@ -6,7 +6,7 @@
 //!
 //! | What went wrong | [`DecodeErrorKind`] |
 //! |---|---|
-//! | The payload is not a JSON object, or the JSON is malformed | [`Format`](DecodeErrorKind::Format) |
+//! | The payload is not a JSON object, the JSON is malformed, or nested deeper than 128 levels | [`Format`](DecodeErrorKind::Format) |
 //! | A required member is missing, or an array is too short/long | [`Occurrence`](DecodeErrorKind::Occurrence) |
 //! | A member has the wrong JSON type | [`Type`](DecodeErrorKind::Type) |
 //! | A value is too long, out of range, or an undefined enum value | [`Property`](DecodeErrorKind::Property) |
@@ -91,7 +91,8 @@ pub enum WholeFloats {
     Coerce,
 }
 
-/// Decoding policy. The strict default is exactly what the specification requires.
+/// Decoding policy. The strict default is what the specification requires of every member it
+/// defines; [`pedantic`](Self::pedantic) also refuses members it does not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DecodeOptions {
@@ -125,7 +126,12 @@ impl Default for DecodeOptions {
 }
 
 impl DecodeOptions {
-    /// Exactly what the specification requires. The default.
+    /// What the specification requires of every member it defines. The default.
+    ///
+    /// One deliberate exception: a member the schema does not define is dropped, not refused,
+    /// although the schemas say `additionalProperties: false` — stations routinely add vendor
+    /// members outside `customData` (see [`UnknownFields`]). [`pedantic`](Self::pedantic)
+    /// refuses them too.
     #[must_use]
     pub const fn strict() -> Self {
         Self {
@@ -227,7 +233,8 @@ impl DecodeOptions {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DecodeErrorKind {
-    /// Malformed JSON, or a payload that is not a JSON object.
+    /// Malformed JSON, a payload that is not a JSON object, or JSON nested deeper than the
+    /// parser's 128 levels — a bound, so a hostile payload costs an error rather than the stack.
     Format,
     /// A required member is absent, or an array's cardinality is wrong.
     Occurrence,

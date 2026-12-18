@@ -9,9 +9,8 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
-use tokio_rustls::rustls;
-use tokio_rustls::rustls::pki_types::pem::PemObject as _;
-use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::pki_types::pem::PemObject as _;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 
 /// Why a TLS configuration could not be built.
 #[derive(Debug)]
@@ -52,7 +51,15 @@ impl From<rustls::Error> for TlsError {
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     // Chosen explicitly rather than through the process-wide default, so a host application
     // that installs a different provider cannot silently change our cipher suites.
-    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    // The post-quantum hybrid first, whatever the provider's default order: through rustls
+    // 0.23.47 it was *last* unless rustls's `prefer-post-quantum` feature was on, and a
+    // default can move in a patch release. The provider's own set and the order of the rest
+    // are kept, FIPS filtering included; the sort is stable.
+    provider
+        .kx_groups
+        .sort_by_key(|group| group.name() != rustls::NamedGroup::X25519MLKEM768);
+    Arc::new(provider)
 }
 
 fn read_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, TlsError> {
@@ -120,6 +127,9 @@ impl ClientTls {
     }
 
     /// Wraps an existing `rustls` configuration.
+    ///
+    /// Its crypto provider is used as it is: the cipher suites and the key-exchange order are
+    /// that configuration's, not this crate's.
     #[must_use]
     pub fn from_config(config: Arc<rustls::ClientConfig>) -> Self {
         Self { config }
@@ -397,7 +407,8 @@ impl ServerTls {
     /// Wraps a `rustls` configuration built by hand.
     ///
     /// Whatever its client-certificate policy, the profile each connection reports follows
-    /// from what that connection presented.
+    /// from what that connection presented. Its crypto provider is used as it is: the cipher
+    /// suites and the key-exchange order are that configuration's, not this crate's.
     #[must_use]
     pub fn from_config(config: Arc<rustls::ServerConfig>) -> Self {
         Self { config }
@@ -415,7 +426,7 @@ impl fmt::Debug for ServerTls {
 }
 
 #[cfg(test)]
-mod wildcard_tests {
+mod tests {
     use super::*;
     use rustls::client::danger::ServerCertVerifier as _;
 
@@ -426,6 +437,127 @@ mod wildcard_tests {
     const CA: &[u8] = include_bytes!("testdata/ca.pem");
     const PLAIN: &[u8] = include_bytes!("testdata/plain.pem");
     const WILD: &[u8] = include_bytes!("testdata/wild.pem");
+
+    /// The group of the first `key_share` entry in a TLS `ClientHello` record.
+    fn first_key_share(hello: &[u8]) -> u16 {
+        let u16_at = |at: usize| u16::from_be_bytes([hello[at], hello[at + 1]]);
+        assert_eq!(hello[0], 22, "a handshake record");
+        assert_eq!(hello[5], 1, "a ClientHello");
+        // record header 5, handshake header 4, legacy_version 2, random 32
+        let mut at = 5 + 4 + 2 + 32;
+        at += 1 + usize::from(hello[at]); // legacy_session_id
+        at += 2 + usize::from(u16_at(at)); // cipher_suites
+        at += 1 + usize::from(hello[at]); // legacy_compression_methods
+        let end = at + 2 + usize::from(u16_at(at));
+        at += 2;
+        while at < end {
+            let (kind, length) = (u16_at(at), usize::from(u16_at(at + 2)));
+            if kind == 51 {
+                // key_share: client_shares length, then the first entry's group
+                return u16_at(at + 4 + 2);
+            }
+            at += 4 + length;
+        }
+        panic!("no key_share extension");
+    }
+
+    fn tls_fixture(name: &str) -> std::path::PathBuf {
+        // Read at run time: `tests/data/tls/` is not in the published package.
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/data/tls")
+            .join(name)
+    }
+
+    fn kit_client() -> Arc<rustls::ClientConfig> {
+        ClientTls::with_root_file(tls_fixture("ca.pem"))
+            .unwrap()
+            .config
+    }
+
+    fn kit_server() -> Arc<rustls::ServerConfig> {
+        ServerTls::new(tls_fixture("csms.pem"), tls_fixture("csms.key"))
+            .unwrap()
+            .config
+    }
+
+    /// Runs a handshake in memory and returns the group both sides agreed on.
+    fn negotiate(
+        client: Arc<rustls::ClientConfig>,
+        server: Arc<rustls::ServerConfig>,
+    ) -> rustls::NamedGroup {
+        let name = ServerName::try_from("127.0.0.1").unwrap();
+        let mut client = rustls::ClientConnection::new(client, name).unwrap();
+        let mut server = rustls::ServerConnection::new(server).unwrap();
+        for _ in 0..16 {
+            let mut wire = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut wire).unwrap();
+            }
+            server.read_tls(&mut wire.as_slice()).unwrap();
+            server.process_new_packets().unwrap();
+            wire.clear();
+            while server.wants_write() {
+                server.write_tls(&mut wire).unwrap();
+            }
+            client.read_tls(&mut wire.as_slice()).unwrap();
+            client.process_new_packets().unwrap();
+            if !client.is_handshaking() && !server.is_handshaking() {
+                let group = client.negotiated_key_exchange_group().unwrap().name();
+                assert_eq!(
+                    Some(group),
+                    server
+                        .negotiated_key_exchange_group()
+                        .map(rustls::crypto::SupportedKxGroup::name)
+                );
+                return group;
+            }
+        }
+        panic!("the handshake did not complete");
+    }
+
+    /// The 0.10.0 promise, on every lockfile: the first key share a station offers is the
+    /// post-quantum hybrid (0x11EC), not a classical group.
+    #[test]
+    fn the_first_key_share_is_x25519mlkem768() {
+        let name = ServerName::try_from("csms.example.com").unwrap();
+        let mut connection = rustls::ClientConnection::new(kit_client(), name).unwrap();
+        let mut hello = Vec::new();
+        connection.write_tls(&mut hello).unwrap();
+        assert_eq!(first_key_share(&hello), 0x11ec);
+        assert_eq!(
+            provider().kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
+
+    #[test]
+    fn a_kit_client_and_server_agree_on_the_hybrid() {
+        assert_eq!(
+            negotiate(kit_client(), kit_server()),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
+
+    /// A station whose TLS stack offers only `secp256r1` still connects: the hybrid is
+    /// preferred, never required.
+    #[test]
+    fn a_classical_only_client_still_connects() {
+        let mut classical = rustls::crypto::aws_lc_rs::default_provider();
+        classical.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::SECP256R1];
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_file(tls_fixture("ca.pem")).unwrap())
+            .unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(classical))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        assert_eq!(
+            negotiate(Arc::new(client), kit_server()),
+            rustls::NamedGroup::secp256r1
+        );
+    }
 
     fn der(pem: &[u8]) -> CertificateDer<'static> {
         CertificateDer::from_pem_slice(pem).unwrap()
