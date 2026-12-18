@@ -6,6 +6,38 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.12.0] — 2026-12-18
+
+A seeded message generator for testing and fuzzing, fuzzing of all three versions in CI, and a
+TLS fix.
+
+### Fixed
+
+- TLS 1.3 now really offers `X25519MLKEM768` first, as 0.10.0 promised. With `rustls` before
+  0.23.48 it came last. The crate now sets the order itself and requires `rustls` 0.23.48 or
+  later. Run `cargo update -p rustls` if your lockfile pins an older one.
+
+### Added
+
+- `testkit::Gen`: a seeded, schema-valid request or response for every action of 1.6, 2.0.1
+  and 2.1, biased towards boundaries. `Generate` does the same for typed messages.
+- `Gen::hostile_request` / `hostile_response` / `mutate`: one field-aware mutation, where it
+  landed, and the `Verdict` (and `CALLERROR` code) of the strict decoder. `testkit::verdict`
+  judges any payload.
+- `testkit::properties`: the fuzz targets' properties as plain functions.
+- `ocpp generate`: the generator as JSON lines, with `--hostile`. The `cli` feature now
+  enables `testkit`.
+- Fuzz target `generated`, and a field-aware custom mutator for `payload`.
+- CI runs every fuzz target for 60 s per push; `scripts/fuzz.sh` does the same locally.
+- `SECURITY.md`: vulnerability reporting and the threat model.
+
+### Changed
+
+- The `payload` and `engine` fuzz targets cover 1.6, 2.0.1 and 2.1. Their first input byte now
+  selects the version; old corpora need re-seeding.
+- `DecodeOptions::strict()` docs: it drops undefined members instead of refusing them;
+  `pedantic()` refuses them.
+
 ## [0.11.0] — 2026-12-16
 
 The CSMS and the Local Controller refuse every upgrade that RFC 6455 and RFC 9112 refuse, and

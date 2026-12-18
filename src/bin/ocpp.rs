@@ -3,6 +3,7 @@
 //! ```text
 //! ocpp actions  [--version 2.1] [--block K]      list the action set
 //! ocpp validate [--version 2.1] --action X [--response] [FILE]
+//! ocpp generate [--version 2.1] --action X [--response] [--seed N] [--count N] [--hostile]
 //! ocpp frame    [--version 2.1] [FILE]           explain an OCPP-J frame
 //! ocpp replay   [--version 2.1] [--lenient] FILE  check a whole capture
 //! ocpp csms     [--bind 127.0.0.1:9000]          run a mock CSMS
@@ -12,7 +13,7 @@
 //! `FILE` may be `-`, which reads standard input.
 
 use std::fmt::Write as _;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -36,6 +37,7 @@ fn main() -> ExitCode {
     let result = match command.as_str() {
         "actions" => actions(&mut args),
         "validate" => validate(&mut args),
+        "generate" => generate(&mut args),
         "frame" => frame(&mut args),
         "replay" => replay(&mut args),
         "signed" => signed(&mut args),
@@ -65,6 +67,7 @@ ocpp {version} — Open Charge Point Protocol tooling
 USAGE:
   ocpp actions  [--version 1.6|2.0.1|2.1] [--block <B>]
   ocpp validate [--version <V>] --action <A> [--response] [--lenient|--pedantic] [FILE]
+  ocpp generate [--version <V>] --action <A> [--response] [--seed <N>] [--count <N>] [--hostile]
   ocpp frame    [--version <V>] [FILE]
   ocpp replay   [--version <V>] [--lenient] <FILE>
   ocpp signed   [--key <PUBLICKEY>] [FILE]
@@ -73,6 +76,10 @@ USAGE:
 
 `signed` reads a SignedMeterValueType object — or a 1.6 SignedData `value` string —
 and reports the record and the public key as the station meant them.
+
+`generate` prints valid payloads, one per line — the same for the same seed. With
+`--hostile`, each is broken in one field and printed with what was changed and the
+answer a conforming peer gives, as one JSON object: payload, pointer, mutation, verdict.
 
 FILE defaults to `-`, which reads standard input.
 A capture for `replay` is one OCPP-J frame per line; a line may be prefixed with
@@ -126,6 +133,82 @@ fn describe<A: ActionName>(
             (action.as_str(), action.block(), kind, direction)
         })
         .collect()
+}
+
+fn generate(args: &mut Args) -> Result<(), String> {
+    use ocpp_kit::testkit::{Gen, Verdict};
+
+    let version = args.version()?;
+    let action = args.value("--action")?.ok_or("--action is required")?;
+    let response = args.flag("--response");
+    let hostile = args.flag("--hostile");
+    let seed: u64 = args.value("--seed")?.map_or(Ok(0), |s| {
+        s.parse()
+            .map_err(|_| format!("--seed {s:?} is not a number"))
+    })?;
+    let count: u64 = args.value("--count")?.map_or(Ok(1), |s| {
+        s.parse()
+            .map_err(|_| format!("--count {s:?} is not a number"))
+    })?;
+    args.finish()?;
+
+    let missing = || {
+        format!(
+            "OCPP {version} has no {action}{}; try `ocpp actions --version {version}`",
+            if response { " response" } else { "" }
+        )
+    };
+    // Buffered, and a closed pipe (`| head`) ends the stream instead of panicking.
+    let mut out = std::io::BufWriter::new(std::io::stdout().lock());
+    for n in 0..count {
+        let mut g = Gen::new(seed.wrapping_add(n));
+        let line = if hostile {
+            let case = if response {
+                g.hostile_response(version, &action)
+            } else {
+                g.hostile_request(version, &action)
+            }
+            .ok_or_else(missing)?;
+            // Short fields first, so a terminal shows what happened before the payload.
+            let verdict = match &case.verdict {
+                Verdict::Valid => r#""verdict":"Valid""#.to_string(),
+                Verdict::Invalid(error) => format!(
+                    r#""verdict":"{:?}","reason":{}"#,
+                    case.verdict
+                        .error_code()
+                        .expect("an invalid verdict has a code"),
+                    serde_json::Value::from(error.to_string())
+                ),
+            };
+            format!(
+                r#"{{"pointer":{},"mutation":"{:?}",{verdict},"payload":{}}}"#,
+                serde_json::Value::from(case.mutation.pointer.as_str()),
+                case.mutation.kind,
+                case.payload.get()
+            )
+        } else {
+            let payload = if response {
+                g.response(version, &action)
+            } else {
+                g.request(version, &action)
+            }
+            .ok_or_else(missing)?;
+            payload.get().to_owned()
+        };
+        if let Err(error) = writeln!(out, "{line}") {
+            return closed_pipe(&error);
+        }
+    }
+    out.flush().or_else(|error| closed_pipe(&error))
+}
+
+/// A reader that stopped reading is not an error.
+fn closed_pipe(error: &std::io::Error) -> Result<(), String> {
+    if error.kind() == std::io::ErrorKind::BrokenPipe {
+        Ok(())
+    } else {
+        Err(format!("writing to stdout: {error}"))
+    }
 }
 
 fn validate(args: &mut Args) -> Result<(), String> {

@@ -9,12 +9,10 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-serde_json = "1"
-bytes = "1"
 
 [dependencies.ocpp-kit]
 path = ".."
-features = ["v1_6", "v2_0_1", "v2_1", "station", "csms", "tokio", "compression", "signed-messages"]
+features = ["v1_6", "v2_0_1", "v2_1", "station", "csms", "tokio", "compression", "signed-messages", "testkit"]
 
 [[bin]]
 name = "frame"
@@ -47,6 +45,13 @@ bench = false
 [[bin]]
 name = "handshake"
 path = "fuzz_targets/handshake.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "generated"
+path = "fuzz_targets/generated.rs"
 test = false
 doc = false
 bench = false

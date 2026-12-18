@@ -1,6 +1,6 @@
 +++
 title = "The ocpp tool"
-description = "Validate a payload, explain an OCPP-J frame, replay a capture in CI, browse the action catalogue, and run a mock CSMS or charging station."
+description = "Validate a payload, generate valid and hostile ones, explain an OCPP-J frame, replay a capture in CI, browse the action catalogue, and run a mock CSMS or charging station."
 weight = 130
 +++
 
@@ -57,6 +57,27 @@ error: /chargingStation/model: maxLength 20 exceeded (got 33 characters)
 
 Add `--response` for a response payload, `--version 1.6` for another version, and `--lenient` /
 `--pedantic` to change the [decoding policy](@/docs/interop.md).
+
+## `generate` — schema-valid messages, and hostile ones
+
+```console
+$ ocpp generate --version 2.1 --action StatusNotification --seed 6
+{"timestamp":"2073-12-24T19:35:41Z","connectorStatus":"Available","evseId":1768856559,"connectorId":0}
+
+$ ocpp generate --version 2.0.1 --action Authorize --response --count 100 > responses.jsonl
+
+$ ocpp generate --version 2.0.1 --action Authorize --seed 3 --hostile
+{"pointer":"/iso15118CertificateHashData/2/issuerNameHash","mutation":"Nested","verdict":"TypeConstraintViolation","reason":"…","payload":{…}}
+```
+
+One payload per line, the same ones for the same `--seed`; `--count N` continues with seeds
+`seed+1`, `seed+2`, …. Strings, lists and numbers lean on their schema boundaries, and strings
+carry multi-byte UTF-8 and JSON escapes, so a peer that mishandles either shows it quickly.
+
+With `--hostile`, each payload is one mutation away from valid, and the line says where
+(`pointer`, a JSON Pointer), what (`mutation`) and what this crate's strict decoder answers:
+`Valid`, or the `CALLERROR` code it would send, with the `reason`. Feed the payloads to the
+system under test and compare its answers with the `verdict` column.
 
 ## `frame` — explain one OCPP-J frame
 

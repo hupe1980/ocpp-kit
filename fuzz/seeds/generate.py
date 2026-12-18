@@ -116,39 +116,63 @@ def write(target, name, data):
         handle.write(data)
 
 
-def v2_1_action_order():
-    """`v2_1::Action::ALL`, read from the generated source: the payload target's selector."""
-    with open(os.path.join(ROOT, "src", "v2_1", "action.rs"), encoding="utf-8") as handle:
+VERSIONS = ("v1_6", "v2_0_1", "v2_1")
+
+
+def action_order(version):
+    """`<version>::Action::ALL`, read from the generated source: the payload target's byte 1."""
+    with open(os.path.join(ROOT, "src", version, "action.rs"), encoding="utf-8") as handle:
         text = handle.read()
     block = text.split("pub const ALL: &'static [Action] = &[", 1)[1].split("];", 1)[0]
     return re.findall(r"Action::(\w+),", block)
 
 
+def selector(version, response=False):
+    """The payload target's byte 0: version index, plus 3 for a response."""
+    return VERSIONS.index(version) + (3 if response else 0)
+
+
 def payload_seeds():
-    order = v2_1_action_order()
-    # Every third action with its required members, and every fifteenth also with every
-    # member and as a response: ~50 files. The fuzzer reaches the rest of the catalogue by
-    # mutating the selector byte, which is why one seed per action is not needed.
-    for index, file_name in enumerate(request_files("v2_1")):
-        if index % 3 != 0:
-            continue
-        action = action_of("v2_1", file_name)
-        selector = order.index(action)
-        for full in (False, True) if index % 15 == 0 else (False,):
-            body = compact(payload("v2_1", file_name, full))
-            write("payload", f"{action}-req-{'full' if full else 'min'}", bytes([selector]) + body.encode())
-        response = response_file("v2_1", action)
-        if index % 15 == 0 and os.path.exists(os.path.join(SCHEMAS, "v2_1", response)):
-            body = compact(payload("v2_1", response, False))
-            write("payload", f"{action}-resp-min", bytes([selector]) + body.encode())
-    # Near-valid shapes the lenient repair loop works on.
-    boot = order.index("BootNotification")
-    meter = order.index("MeterValues")
-    write("payload", "quirk-offsetless-time", bytes([boot]) + b'{"reason":"PowerUp","chargingStation":{"model":"M","vendorName":"V"},"x":"2026-11-07T12:00:00"}')
-    write("payload", "quirk-numeric-string", bytes([meter]) + b'{"evseId":"1","meterValue":[{"timestamp":"2026-11-07 12:00:00","sampledValue":[{"value":"20000.0"}]}]}')
-    write("payload", "quirk-whole-float", bytes([meter]) + b'{"evseId":1.0,"meterValue":[{"timestamp":"2026-11-07T12:00:00Z","sampledValue":[{"value":2e4}]}]}')
-    write("payload", "quirk-unknown-enum", bytes([boot]) + b'{"reason":"Reboot2","chargingStation":{"model":"M","vendorName":"V"}}')
-    write("payload", "not-an-object", bytes([boot]) + b'[1,"2",null]')
+    # Per version, every third action with its required members, and every fifteenth also
+    # with every member and as a response. The fuzzer reaches the rest of the catalogue by
+    # mutating byte 1, which is why one seed per action is not needed.
+    for version in VERSIONS:
+        order = action_order(version)
+        for index, file_name in enumerate(request_files(version)):
+            if index % 3 != 0:
+                continue
+            action = action_of(version, file_name)
+            if action not in order:
+                continue
+            head = bytes([selector(version), order.index(action)])
+            for full in (False, True) if index % 15 == 0 else (False,):
+                body = compact(payload(version, file_name, full))
+                write("payload", f"{version}-{action}-req-{'full' if full else 'min'}", head + body.encode())
+            response = response_file(version, action)
+            if index % 15 == 0 and os.path.exists(os.path.join(SCHEMAS, version, response)):
+                body = compact(payload(version, response, False))
+                head = bytes([selector(version, True), order.index(action)])
+                write("payload", f"{version}-{action}-resp-min", head + body.encode())
+    # Near-valid shapes the lenient repair loop works on (2.1 requests).
+    order = action_order("v2_1")
+    boot = bytes([selector("v2_1"), order.index("BootNotification")])
+    meter = bytes([selector("v2_1"), order.index("MeterValues")])
+    write("payload", "quirk-offsetless-time", boot + b'{"reason":"PowerUp","chargingStation":{"model":"M","vendorName":"V"},"x":"2026-11-07T12:00:00"}')
+    write("payload", "quirk-numeric-string", meter + b'{"evseId":"1","meterValue":[{"timestamp":"2026-11-07 12:00:00","sampledValue":[{"value":"20000.0"}]}]}')
+    write("payload", "quirk-whole-float", meter + b'{"evseId":1.0,"meterValue":[{"timestamp":"2026-11-07T12:00:00Z","sampledValue":[{"value":2e4}]}]}')
+    write("payload", "quirk-unknown-enum", boot + b'{"reason":"Reboot2","chargingStation":{"model":"M","vendorName":"V"}}')
+    write("payload", "not-an-object", boot + b'[1,"2",null]')
+    # 1.6's own quirk: a whole-float integer in MeterValues.
+    order16 = action_order("v1_6")
+    write("payload", "v1_6-quirk-whole-float", bytes([selector("v1_6"), order16.index("MeterValues")]) + b'{"connectorId":1.0,"meterValue":[{"timestamp":"2026-11-07T12:00:00Z","sampledValue":[{"value":"1"}]}]}')
+
+
+def generated_seeds():
+    # The `generated` target reads choices from raw bytes; a few deterministic byte strings
+    # of different lengths start it off across versions and actions.
+    for n in range(24):
+        data = bytes((n * 37 + i * 101 + (i * i) % 251) % 256 for i in range(8 + n * 6))
+        write("generated", f"bytes-{n:02}", data)
 
 
 def frame_seeds():
@@ -193,30 +217,39 @@ def frame_seeds():
 
 
 def engine_seeds():
+    # Byte 0 picks the version (`% 3`); the rest is one frame per line.
     hb = '[2,"{id}","Heartbeat",{{}}]'
-    boot = compact([2, "b-1", "BootNotification", payload("v2_1", "BootNotificationRequest.json", False)])
-    boot_ok = compact([3, "b-1", payload("v2_1", "BootNotificationResponse.json", False)])
-    sequences = {
-        "boot-then-heartbeats": [boot, hb.format(id="h-1"), hb.format(id="h-2")],
-        "result-for-unknown-call": ['[3,"never-sent",{}]', '[4,"never-sent","GenericError","",{}]'],
-        "duplicate-id": [hb.format(id="dup"), hb.format(id="dup")],
-        "boot-result": [boot_ok, boot],
-        "send-frame": ['[6,"s-1","NotifyPeriodicEventStream",{"id":1,"pending":0,"basetime":"2026-11-07T12:00:00Z","data":[]}]'],
-        "callresulterror": ['[5,"x","GenericError","",{}]'],
-        "garbage-then-call": ["not json", "[", '[2,"1"]', hb.format(id="ok")],
-        "unknown-action": ['[2,"u-1","NoSuchAction",{}]'],
-        "invalid-payload": ['[2,"i-1","BootNotification",{"reason":"Nope"}]'],
-        "rejected-1.6-error-code": ['[4,"1","FormationViolation","",{}]'],
-        "many-calls": [hb.format(id=f"m-{n}") for n in range(12)],
-    }
-    for name, lines in sequences.items():
-        write("engine", name, "\n".join(lines) + "\n")
-    # A selection of every 2.1 request, one per line, as a peer might send them.
-    calls = []
-    for file_name in request_files("v2_1")[::6]:
-        action = action_of("v2_1", file_name)
-        calls.append(compact([2, f"c-{action}"[:36], action, payload("v2_1", file_name, False)]))
-    write("engine", "catalogue", "\n".join(calls) + "\n")
+    deep = "[" * 10_000 + "]" * 10_000
+    for version in VERSIONS:
+        prefix = bytes([VERSIONS.index(version)])
+        request = "BootNotificationRequest.json" if version != "v1_6" else "BootNotification.json"
+        boot = compact([2, "b-1", "BootNotification", payload(version, request, False)])
+        boot_ok = compact([3, "b-1", payload(version, "BootNotificationResponse.json", False)])
+        sequences = {
+            "boot-then-heartbeats": [boot, hb.format(id="h-1"), hb.format(id="h-2")],
+            "result-for-unknown-call": ['[3,"never-sent",{}]', '[4,"never-sent","GenericError","",{}]'],
+            "duplicate-id": [hb.format(id="dup"), hb.format(id="dup")],
+            "boot-result": [boot_ok, boot],
+            "send-frame": ['[6,"s-1","NotifyPeriodicEventStream",{"id":1,"pending":0,"basetime":"2026-11-07T12:00:00Z","data":[]}]'],
+            "callresulterror": ['[5,"x","GenericError","",{}]'],
+            "garbage-then-call": ["not json", "[", '[2,"1"]', hb.format(id="ok")],
+            "unknown-action": ['[2,"u-1","NoSuchAction",{}]'],
+            "invalid-payload": ['[2,"i-1","BootNotification",{"reason":"Nope"}]'],
+            "rejected-1.6-error-code": ['[4,"1","FormationViolation","",{}]'],
+            "many-calls": [hb.format(id=f"m-{n}") for n in range(12)],
+            # A malformed call never ends the session: the action is not a string, or the
+            # frame is nested deeper than any decoder should recurse.
+            "malformed-actions": ['[2,"a-1",["Heartbeat"],{}]', '[2,"a-2",{"x":1},{}]', '[2,"a-3",42,{}]', '[2,"a-4",null,{}]', '[2,"a-5",true,{}]', hb.format(id="after")],
+            "deep-nesting": [f'[2,"d-1",{deep},{{}}]', f'[2,"d-2","Heartbeat",{deep}]', hb.format(id="after")],
+        }
+        for name, lines in sequences.items():
+            write("engine", f"{version}-{name}", prefix + ("\n".join(lines) + "\n").encode())
+        # A selection of every request, one per line, as a peer might send them.
+        calls = []
+        for file_name in request_files(version)[::6]:
+            action = action_of(version, file_name)
+            calls.append(compact([2, f"c-{action}"[:36], action, payload(version, file_name, False)]))
+        write("engine", f"{version}-catalogue", prefix + ("\n".join(calls) + "\n").encode())
 
 
 def ws_frame(opcode, payload_bytes, fin=True, mask=None, rsv1=False):
@@ -320,6 +353,7 @@ def main():
     if os.path.isdir(OUT):
         shutil.rmtree(OUT)
     payload_seeds()
+    generated_seeds()
     frame_seeds()
     engine_seeds()
     websocket_seeds()

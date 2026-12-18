@@ -11,7 +11,7 @@ repository = "https://github.com/hupe1980/ocpp-kit"
 
 [package]
 name = "ocpp-kit"
-version = "0.11.0"
+version = "0.12.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "Open Charge Point Protocol (OCPP 1.6J, 2.0.1, 2.1) toolkit for Rust: typed messages, OCPP-J framing, a sans-I/O protocol engine, and transports for charging stations, CSMS and local controllers."
@@ -51,6 +51,9 @@ flate2 = { version = "1.1", optional = true, default-features = false, features 
 
 # --- TLS --------------------------------------------------------------------
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["tls12", "aws-lc-rs", "logging"] }
+# Direct, for the floor: before 0.23.48, with default features off, X25519MLKEM768 came last.
+# `transport::tls` also orders the groups itself.
+rustls = { version = "0.23.48", optional = true, default-features = false, features = ["std", "tls12", "aws_lc_rs", "logging"] }
 rustls-pki-types = { version = "1.11", optional = true, features = ["std"] }
 webpki-roots = { version = "1.0", optional = true }
 # The certificate parser rustls already uses, for the wildcard check on a CSMS certificate.
@@ -98,7 +101,11 @@ required-features = ["v1_6", "v2_0_1", "v2_1"]
 
 [[test]]
 name = "fuzz_regressions"
-required-features = ["tokio"]
+required-features = ["tokio", "testkit", "v1_6", "v2_0_1", "v2_1"]
+
+[[test]]
+name = "generate"
+required-features = ["testkit", "v1_6", "v2_0_1", "v2_1"]
 
 [[test]]
 name = "decode_classification"
@@ -154,8 +161,9 @@ signed-messages = []
 # An entropy source. Enables `types::RandomIds`, which is what makes outgoing MessageIds
 # unique across reboots as Part 4 §4.1.4 requires. Implied by `tokio`.
 getrandom = ["dep:getrandom"]
-# Test scaffolding for downstream crates: a simulated driver for the sans-I/O engine, and
-# mock peers. Belongs in `[dev-dependencies]`.
+# Test scaffolding for downstream crates: a simulated driver for the sans-I/O engine, mock
+# peers, a seeded generator of valid messages for every action of every version, a field-aware
+# mutator, and the fuzz targets' properties. Belongs in `[dev-dependencies]`.
 testkit = ["std"]
 jws-es256 = ["signed-messages", "dep:p256", "dep:sha2"]
 tokio = [
@@ -171,6 +179,7 @@ tokio = [
 ]
 rustls = [
     "tokio",
+    "dep:rustls",
     "dep:tokio-rustls",
     "dep:rustls-pki-types",
     "dep:webpki-roots",
@@ -178,7 +187,7 @@ rustls = [
 ]
 # Spans and events from the transport, which is the only part with anything to trace.
 tracing = ["tokio", "dep:tracing"]
-cli = ["tokio", "station", "csms", "v1_6", "v2_0_1", "v2_1", "dep:tokio", "tokio/rt-multi-thread"]
+cli = ["tokio", "station", "csms", "v1_6", "v2_0_1", "v2_1", "testkit", "dep:tokio", "tokio/rt-multi-thread"]
 full = ["tokio", "rustls", "tracing", "station", "csms", "cli", "compression", "signed-messages", "jws-es256", "getrandom", "testkit"]
 
 [[bin]]

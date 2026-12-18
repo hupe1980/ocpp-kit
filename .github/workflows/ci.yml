@@ -18,6 +18,8 @@ env:
   RUSTFLAGS: -D warnings
   RUSTDOCFLAGS: -D warnings
   RUST_BACKTRACE: 1
+  # Seconds each fuzz target runs, in CI and in `cargo xtask ci`.
+  FUZZ_SECONDS: 60
 
 jobs:
   fmt:
@@ -167,16 +169,31 @@ jobs:
       - run: cargo xtask doctest-site
 
   fuzz:
-    name: fuzz targets build
+    name: fuzz (${{ matrix.target }}, 60 s)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [frame, payload, engine, websocket, handshake, generated]
+    env:
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@nightly
       - uses: Swatinem/rust-cache@v2
-      # `taiki-e/install-action` has no cargo-fuzz manifest, so it is built here and cached.
-      - run: cargo install cargo-fuzz --locked
-      # Building them keeps the targets honest even on runs that do not fuzz.
-      - run: cargo fuzz build --dev
+        with:
+          workspaces: fuzz
+      # Pinned and locked: a new cargo-fuzz release cannot change what this job runs.
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      # Every target, every push, for a fixed time; new inputs go to fuzz/target/corpus/, the
+      # committed corpus is only read. Locally `cargo xtask ci` runs this line with $TARGET
+      # unset, which runs all six in parallel.
+      - run: sh scripts/fuzz.sh "$FUZZ_SECONDS" $TARGET
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/
 
   deny:
     name: cargo-deny

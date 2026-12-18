@@ -1,0 +1,1 @@
+*{"requestId":1,"chargingLimitSource":"EMS","chargingProfile":[{"id":1,"stackLevel":1,"chargingProfilePurpose":"ChargingStationExternalConstraints","chargingProfileKind":"Absolute","chargingSchedule":[{"id":1,"chargingRateUnit":"W","chargingSchedulePeriod":[{"startPeriod":1,"limit":1.5}]}]}],"evseId":1}

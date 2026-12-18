@@ -1,0 +1,1 @@
+${"timeBase":"2026-11-07T12:00:00Z","chargingSchedule":{"id":1,"chargingRateUnit":"W","chargingSchedulePeriod":[{"startPeriod":1,"limit":1.5}]},"evseId":1}

@@ -704,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "ocpp-kit"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "base64",
  "bytes",
@@ -716,6 +716,7 @@ dependencies = [
  "jiff",
  "p256",
  "rusqlite",
+ "rustls",
  "rustls-pki-types",
  "rustls-webpki",
  "serde",
