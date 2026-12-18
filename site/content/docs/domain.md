@@ -484,7 +484,8 @@ assert_eq!(ledger.ingest(&updated), Ingested::Duplicate);   // the station retri
 ```
 
 It also detects gaps — an offline period whose queue overflowed shows up as
-`AppliedWithGap { missing }` — and folds 1.6's `StartTransaction` / `MeterValues` /
+`AppliedWithGap { missing }`, the absent `seqNo`s as ranges (`[4..=6]`). The cost is linear in
+the events received, never in a `seqNo` the station chose. It folds 1.6's `StartTransaction` / `MeterValues` /
 `StopTransaction` into the same model through `ingest_unsequenced`.
 
 ### The energy figures

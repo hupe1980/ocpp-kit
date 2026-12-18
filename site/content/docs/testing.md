@@ -115,7 +115,7 @@ and 2.1, and each runs for 60 seconds on every push and pull request:
 |---|---|
 | `frame` | the OCPP-J parser never panics, and anything it parses re-serializes and re-parses to the same frame |
 | `payload` | decoding never panics under any policy, and whatever it accepts is a fixed point: decoded again, it encodes to the same bytes |
-| `generated` | structure-aware: the input drives the generator; a generated message re-encodes byte-identically, and a mutation of it gets a deterministic verdict |
+| `generated` | structure-aware: the input drives the generator; a generated message re-encodes byte-identically, a mutation of it gets a deterministic verdict, and generated `TransactionEvent`s get consistent ledger gap verdicts |
 | `engine` | the engine survives arbitrary peer input, in both roles, and only ever emits frames it can parse itself |
 | `websocket` | the WebSocket codec always terminates, never panics, and round-trips whatever it decodes |
 | `handshake` | the HTTP upgrade parser never panics, is deterministic, and refuses only with 400, 405 or 426 |

@@ -7,7 +7,8 @@
 # The committed corpus fuzz/corpus/<target> is only *read*. libFuzzer writes every new input
 # into the first corpus directory it is given, so that is fuzz/target/corpus/<target>
 # (ignored); a run never leaves thousands of files in the working tree. To keep a find, merge
-# it: see fuzz/README.md. A crash lands in fuzz/artifacts/<target>/ and fails the run.
+# it: see fuzz/README.md. A crash, or an input running over 10 s, lands in
+# fuzz/artifacts/<target>/ and fails the run.
 set -eu
 
 seconds="${1:-60}"
@@ -31,7 +32,7 @@ pids=""
 for target in $targets; do
     mkdir -p "target/corpus/$target"
     cargo +nightly fuzz run "$target" "target/corpus/$target" "corpus/$target" -- \
-        -max_total_time="$seconds" -print_final_stats=1 >"target/fuzz-$target.log" 2>&1 &
+        -max_total_time="$seconds" -timeout=10 -print_final_stats=1 >"target/fuzz-$target.log" 2>&1 &
     pids="$pids $!:$target"
 done
 for entry in $pids; do

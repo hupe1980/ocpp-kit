@@ -10,6 +10,7 @@
 //! | [`frame`] | one OCPP-J frame | parses under 1.6, 2.0.1, 2.1 without panicking; what parses re-serializes and re-parses to the same frame |
 //! | [`payload`] | byte 0: version (`% 3`) and direction (`/ 3 % 2`); byte 1: action; rest: JSON | decoding never panics under strict, pedantic or lenient; what decodes normalises to a fixed point |
 //! | [`engine`] | byte 0: version; rest: newline-separated frames | station and CSMS engines survive the sequence and emit only frames they parse |
+//! | [`ledger`] | bytes driving [`Gen::from_bytes`] | generated 2.0.1/2.1 `TransactionEvent`s, ingested into one transaction, get gap verdicts that are sorted, disjoint, maximal ranges below the highest `seqNo` (feature `csms`) |
 //! | [`generated`] | bytes driving [`Gen::from_bytes`] | a generated payload decodes strictly to the identical text; one mutation's verdict is the decoder's, and a still-valid mutation normalises to a fixed point |
 //! | [`websocket`] | raw socket bytes | the RFC 6455 codec terminates, never panics, round-trips what it decodes (feature `tokio`) |
 //! | [`handshake`] | an HTTP upgrade request | validation never panics, is deterministic, refuses only with 400, 405 or 426 (feature `tokio`) |
@@ -211,6 +212,78 @@ pub fn generated(data: &[u8]) {
             .expect("same action")
             .expect("valid");
         assert_eq!(once.get(), twice.get(), "{mutation:?}: not a fixed point");
+    }
+}
+
+/// Run by `fuzz/fuzz_targets/generated.rs` beside [`generated`]: up to 16 generated
+/// `TransactionEvent`s, through the domain funnel into one ledger transaction. Every gap
+/// verdict must be sorted, disjoint, maximal ranges below the highest `seqNo`. The generator
+/// leans on integer extremes, so a `seqNo` of `i32::MAX` comes up quickly; the fuzzer's
+/// per-input timeout is what bounds the time.
+#[cfg(feature = "csms")]
+pub fn ledger(data: &[u8]) {
+    use alloc::collections::BTreeSet;
+
+    use super::Generate as _;
+    use crate::csms::events::{observe_v21, observe_v201, to_ledger_event};
+    use crate::csms::ledger::{Ingested, Ledger};
+    use crate::types::Identity;
+
+    let mut g = Gen::from_bytes(data);
+    let identity = Identity::new("CS-FUZZ").expect("a valid identity");
+    let mut ledger = Ledger::new();
+    let mut seen = BTreeSet::new();
+    let count = 1 + g.below(16);
+    for _ in 0..count {
+        let observed = if g.bool() {
+            let request = crate::v2_1::TransactionEventRequest::generate(&mut g);
+            observe_v21(&crate::v2_1::CsRequest::TransactionEvent(request))
+        } else {
+            let request = crate::v2_0_1::TransactionEventRequest::generate(&mut g);
+            observe_v201(&crate::v2_0_1::CsRequest::TransactionEvent(request))
+        };
+        let Some(mut event) = to_ledger_event(&identity, &observed) else {
+            continue;
+        };
+        event.transaction_id = "tx".into();
+        let new = seen.insert(event.seq_no);
+        let verdict = ledger.ingest(&event);
+        let record = ledger.transaction(&identity, "tx").expect("recorded");
+        let missing = record.missing();
+        match verdict {
+            Ingested::Duplicate => {
+                assert!(!new, "a first seqNo {} called a duplicate", event.seq_no);
+            }
+            Ingested::Applied => assert!(missing.is_empty(), "Applied with gaps {missing:?}"),
+            Ingested::AppliedWithGap { missing: reported } => assert_eq!(reported, missing),
+            _ => {}
+        }
+        let highest = seen.iter().next_back().copied().unwrap_or(-1);
+        let mut previous_end = -2;
+        for range in &missing {
+            assert!(range.start() <= range.end(), "empty range {range:?}");
+            assert!(
+                *range.start() > previous_end + 1,
+                "{missing:?} is not sorted and disjoint"
+            );
+            assert!(
+                *range.end() < highest,
+                "{range:?} reaches the highest seqNo {highest}"
+            );
+            assert!(
+                *range.start() == 0 || seen.contains(&(range.start() - 1)),
+                "{range:?} is not maximal"
+            );
+            assert!(
+                seen.contains(&(range.end() + 1)),
+                "{range:?} is not maximal"
+            );
+            assert!(
+                seen.range(range.clone()).next().is_none(),
+                "{range:?} holds a received seqNo"
+            );
+            previous_end = *range.end();
+        }
     }
 }
 

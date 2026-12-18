@@ -25,7 +25,7 @@ What the crate defends, against whom, and with what:
 |---|---|---|
 | On the network, no credentials | connect, speak nonsense, open sockets and go quiet | TLS (1.2/1.3 only, no configuration below that), the authenticator, `max_pending_handshakes` and `handshake_timeout` |
 | Recording traffic today to decrypt later | store TLS sessions until a quantum computer breaks classical key exchange | TLS 1.3 offers and prefers the hybrid `X25519MLKEM768` first — set in code, independent of the rustls patch release a lockfile resolves |
-| A compromised charging station | send anything a station may send, under its own identity | the 401 on a username/identity mismatch, per-session bounds, the payload-size cap |
+| A compromised charging station | send anything a station may send, under its own identity | the 401 on a username/identity mismatch, per-session bounds, the payload-size cap; work sized by what it sent, never by a number it chose |
 | A station impersonating another | — | the username-versus-identity check (A00.FR.207), enforced before the application's authenticator sees the request |
 | A Local Controller in the path | read and rewrite every OCPP-J frame; TLS terminates at it | Part 4 chapter 7 JWS signed messages with `SignaturePolicy::Required` |
 | An intermediary stripping a signature | downgrade a signed frame to an unsigned one | `SignaturePolicy` has no default; `Required` refuses the unsigned frame |

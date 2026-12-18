@@ -6,6 +6,28 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.13.0] — 2026-12-18
+
+### Security
+
+- `csms::ledger`: one `TransactionEvent` with a `seqNo` near `i32::MAX` made `Ledger::ingest`
+  enumerate every lower number, which cost minutes of CPU and up to 8 GB per event, and the
+  same again at every `DurableLedger` restart. Gaps are now computed from the events received,
+  so the cost no longer depends on the `seqNo` value. Reported by emob.
+
+### Changed
+
+- **Breaking:** `Ingested::AppliedWithGap { missing }`, `Record::missing()` and
+  `Ledger::incomplete()` report gaps as `Vec<RangeInclusive<i32>>` (`[4..=6]`), not as single
+  `seqNo`s.
+- `DurableLedger` replays its journal without recomputing verdicts.
+- Fuzzing fails an input that runs longer than 10 s.
+
+### Added
+
+- `testkit::properties::ledger`, which the `generated` fuzz target runs: generated
+  `TransactionEvent`s must get consistent gap verdicts.
+
 ## [0.12.0] — 2026-12-18
 
 A seeded message generator for testing and fuzzing, fuzzing of all three versions in CI, and a

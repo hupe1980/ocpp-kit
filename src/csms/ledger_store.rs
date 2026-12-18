@@ -50,9 +50,8 @@ pub enum JournalEntry {
 impl JournalEntry {
     fn apply(&self, ledger: &mut Ledger) {
         match self {
-            JournalEntry::Ingest { event } => {
-                let _ = ledger.ingest(event);
-            }
+            // Replay records without judging: the verdicts were given when the events arrived.
+            JournalEntry::Ingest { event } => ledger.record(event),
             JournalEntry::IngestUnsequenced { event } => {
                 let _ = ledger.ingest_unsequenced(event);
             }
@@ -432,6 +431,22 @@ mod tests {
             )
             .with_meter(decimal!(2100.0)),
         ]
+    }
+
+    #[test]
+    fn a_journaled_far_seq_no_reopens_at_once() {
+        let mut ledger = DurableLedger::open(MemLedgerStore::new()).unwrap();
+        let far = TransactionEvent::new(
+            station(),
+            "tx-1",
+            i32::MAX,
+            EventKind::Updated,
+            at("2026-11-07T10:00:00Z"),
+        );
+        let _ = ledger.ingest(&far).unwrap();
+        let ledger = DurableLedger::open(ledger.into_store()).unwrap();
+        let record = ledger.ledger().transaction(&station(), "tx-1").unwrap();
+        assert_eq!(record.missing(), alloc::vec![0..=i32::MAX - 1]);
     }
 
     #[test]
