@@ -50,6 +50,7 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::RangeInclusive;
 
 use serde::{Deserialize, Serialize};
 
@@ -175,7 +176,8 @@ impl TransactionEvent {
 /// message, which on 1.6 produces a session that begins and ends at the same instant.
 ///
 /// `AppliedWithGap` is not a refusal: the event is recorded, and `missing` names the `seqNo`s
-/// that never arrived. A consumer that discards it bills a transaction with a hole in it.
+/// that never arrived, as ranges. A consumer that discards it bills a transaction with a hole
+/// in it.
 ///
 /// The enum is `#[non_exhaustive]`, so a consumer has to decide what an unrecognised verdict
 /// means rather than matching its way out of the question. Both directions cost something and
@@ -195,8 +197,8 @@ pub enum Ingested {
     /// period whose queue overflowed, or a station that skipped a message after exhausting
     /// its retries.
     AppliedWithGap {
-        /// The `seqNo`s that have never arrived.
-        missing: Vec<i32>,
+        /// The `seqNo`s that have never arrived, as sorted, disjoint ranges.
+        missing: Vec<RangeInclusive<i32>>,
     },
     /// This exact `(station, transaction, seqNo)` has already been recorded. The station
     /// retried; do not bill it twice.
@@ -263,12 +265,30 @@ pub struct Record {
 }
 
 impl Record {
-    /// The `seqNo`s that have not arrived, below the highest one seen.
+    /// The `seqNo`s that have not arrived, below the highest one seen, as sorted, disjoint
+    /// ranges.
+    ///
+    /// Linear in the number of events recorded, whatever their `seqNo`s: a station that jumps
+    /// to `i32::MAX` costs one range, not two billion entries. Negative `seqNo`s (2.0.1 allows
+    /// them) are recorded but never part of a gap.
     #[must_use]
-    pub fn missing(&self) -> Vec<i32> {
-        (0..=self.highest)
-            .filter(|seq| !self.seen.contains(seq))
-            .collect()
+    pub fn missing(&self) -> Vec<RangeInclusive<i32>> {
+        let mut gaps = Vec::new();
+        let mut next = 0;
+        for &seq in self.seen.range(0..) {
+            if seq > next {
+                gaps.push(next..=seq - 1);
+            }
+            next = seq.saturating_add(1);
+        }
+        gaps
+    }
+
+    /// Whether every `seqNo` from 0 to the highest has arrived. O(log n) for a station that
+    /// sends no negative `seqNo`s.
+    fn is_contiguous(&self) -> bool {
+        let non_negative = self.seen.len() - self.seen.range(..0).count();
+        i64::try_from(non_negative).is_ok_and(|n| n == i64::from(self.highest) + 1)
     }
 
     /// Whether the transaction is still open.
@@ -440,6 +460,25 @@ impl Ledger {
 
     /// Records one event, deduplicating on `(station, transaction, seqNo)`.
     pub fn ingest(&mut self, event: &TransactionEvent) -> Ingested {
+        match self.apply(event) {
+            None => Ingested::Duplicate,
+            Some((_, true)) => Ingested::AfterEnd,
+            Some((record, false)) if record.is_contiguous() => Ingested::Applied,
+            Some((record, false)) => Ingested::AppliedWithGap {
+                missing: record.missing(),
+            },
+        }
+    }
+
+    /// [`ingest`](Self::ingest) without the verdict, for a journal replay: the verdicts were
+    /// given the first time.
+    pub(crate) fn record(&mut self, event: &TransactionEvent) {
+        let _ = self.apply(event);
+    }
+
+    /// Records `event`. `None` for a duplicate; otherwise the record and whether the
+    /// transaction had already ended.
+    fn apply(&mut self, event: &TransactionEvent) -> Option<(&Record, bool)> {
         let key = (event.identity.clone(), event.transaction_id.clone());
         let record = self.records.entry(key).or_insert_with(|| Record {
             identity: event.identity.clone(),
@@ -460,7 +499,7 @@ impl Ledger {
         });
 
         if record.seen.contains(&event.seq_no) {
-            return Ingested::Duplicate;
+            return None;
         }
         let after_end = record.ended_at.is_some();
 
@@ -508,16 +547,7 @@ impl Ledger {
             }
             EventKind::Updated => {}
         }
-
-        if after_end {
-            return Ingested::AfterEnd;
-        }
-        let missing = record.missing();
-        if missing.is_empty() {
-            Ingested::Applied
-        } else {
-            Ingested::AppliedWithGap { missing }
-        }
+        Some((record, after_end))
     }
 
     /// Records an event for a version that has no `seqNo` — OCPP 1.6 — assigning the next
@@ -564,7 +594,7 @@ impl Ledger {
     }
 
     /// Every transaction with missing sequence numbers, across all stations.
-    pub fn incomplete(&self) -> impl Iterator<Item = (&Record, Vec<i32>)> {
+    pub fn incomplete(&self) -> impl Iterator<Item = (&Record, Vec<RangeInclusive<i32>>)> {
         self.records.values().filter_map(|record| {
             let missing = record.missing();
             (!missing.is_empty()).then_some((record, missing))
@@ -635,7 +665,7 @@ mod tests {
         assert_eq!(
             ledger.ingest(&event(3, EventKind::Updated)),
             Ingested::AppliedWithGap {
-                missing: alloc::vec![1, 2]
+                missing: alloc::vec![1..=2]
             }
         );
         assert_eq!(ledger.incomplete().count(), 1);
@@ -647,6 +677,52 @@ mod tests {
             "the gap has closed"
         );
         assert_eq!(ledger.incomplete().count(), 0);
+    }
+
+    /// One event with a station-chosen `seqNo` costs one range, not two billion entries.
+    #[test]
+    fn a_seq_no_at_i32_max_is_one_range() {
+        let mut ledger = Ledger::new();
+        assert_eq!(
+            ledger.ingest(&event(i32::MAX, EventKind::Updated)),
+            Ingested::AppliedWithGap {
+                missing: alloc::vec![0..=i32::MAX - 1]
+            }
+        );
+        for seq in [0, 3, 7] {
+            let _ = ledger.ingest(&event(seq, EventKind::Updated));
+        }
+        assert_eq!(
+            ledger.transaction(&station(), "tx-1").unwrap().missing(),
+            alloc::vec![1..=2, 4..=6, 8..=i32::MAX - 1]
+        );
+        assert_eq!(
+            ledger.ingest(&event(i32::MAX, EventKind::Updated)),
+            Ingested::Duplicate
+        );
+    }
+
+    #[test]
+    fn a_negative_seq_no_is_never_a_gap() {
+        let mut ledger = Ledger::new();
+        assert_eq!(
+            ledger.ingest(&event(-5, EventKind::Started)),
+            Ingested::Applied
+        );
+        assert_eq!(
+            ledger.ingest(&event(0, EventKind::Updated)),
+            Ingested::Applied
+        );
+        assert_eq!(
+            ledger.ingest(&event(2, EventKind::Updated)),
+            Ingested::AppliedWithGap {
+                missing: alloc::vec![1..=1]
+            }
+        );
+        assert_eq!(
+            ledger.ingest(&event(-5, EventKind::Started)),
+            Ingested::Duplicate
+        );
     }
 
     #[test]

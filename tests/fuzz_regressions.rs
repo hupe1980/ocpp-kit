@@ -108,6 +108,11 @@ fn generated_inputs_hold_the_generated_property() {
 }
 
 #[test]
+fn generated_inputs_hold_the_ledger_property() {
+    replay("generated", properties::ledger, true);
+}
+
+#[test]
 fn the_targets_are_the_ones_replayed() {
     let mut found: Vec<String> = inputs(&root().join("fuzz/fuzz_targets"))
         .iter()

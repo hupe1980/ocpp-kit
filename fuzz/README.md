@@ -7,7 +7,7 @@ Six `cargo fuzz` targets over the code that faces hostile input. Every target co
 |---|---|---|
 | `frame` | one OCPP-J frame (UTF-8) | parses under 1.6, 2.0.1 and 2.1 without panicking; anything parsed re-serializes and re-parses to the same frame |
 | `payload` | byte 0: version (`% 3`) and direction (`/ 3 % 2`); byte 1: action index; rest: JSON | decoding never panics under strict, pedantic or lenient; whatever decodes normalises to a fixed point |
-| `generated` | bytes that drive the message generator's choices | a generated payload decodes strictly to the identical text; one field-aware mutation of it gets a deterministic verdict, and a still-valid one normalises to a fixed point |
+| `generated` | bytes that drive the message generator's choices | a generated payload decodes strictly to the identical text; one field-aware mutation of it gets a deterministic verdict, and a still-valid one normalises to a fixed point; generated `TransactionEvent`s get consistent CSMS ledger gap verdicts |
 | `engine` | byte 0: version (`% 3`); rest: newline-separated frames | a station engine and a CSMS engine survive the sequence and only emit frames they can parse |
 | `websocket` | raw bytes off the socket | the RFC 6455 codec (both roles, no deflate) terminates, never panics, round-trips what it decodes |
 | `handshake` | an HTTP upgrade request | the server's request validation never panics, is deterministic, and refuses only with 400, 405 or 426 |
@@ -45,7 +45,7 @@ sh scripts/fuzz.sh 600 payload engine # ten minutes, two targets
 ```
 
 The script needs a nightly toolchain and `cargo install cargo-fuzz`, and skips with a message
-without them. It is what CI runs. New inputs go to `fuzz/target/corpus/<target>/`, never into
+without them. It is what CI runs. An input that runs longer than 10 s fails like a crash. New inputs go to `fuzz/target/corpus/<target>/`, never into
 the committed corpus — libFuzzer writes to the first corpus directory it is given — and each
 target's log is `fuzz/target/fuzz-<target>.log`.
 

@@ -394,7 +394,17 @@ fn a_gap_is_reported_exactly_when_a_sequence_number_is_missing() {
             .filter(|seq| !sent.contains(seq))
             .collect();
         let record = ledger.transaction(&station, "tx-1").unwrap();
-        assert_eq!(record.missing(), expected, "seed {seed}");
+        let ranges = record.missing();
+        let flat: Vec<i32> = ranges.iter().cloned().flatten().collect();
+        assert_eq!(flat, expected, "seed {seed}");
+        // Each range is maximal: bounded by a received seqNo (or by 0) on both sides.
+        for range in &ranges {
+            assert!(
+                *range.start() == 0 || sent.contains(&(range.start() - 1)),
+                "seed {seed}"
+            );
+            assert!(sent.contains(&(range.end() + 1)), "seed {seed}");
+        }
     }
 }
 
