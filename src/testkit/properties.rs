@@ -83,10 +83,17 @@ pub fn frame(data: &[u8]) {
         match Frame::parse(text, version) {
             Ok(frame) => {
                 // What parsed must serialize and parse back to the same frame: that is what
-                // makes relaying safe.
+                // makes relaying safe. The one change allowed: a code the version lacks
+                // (2.x-only codes on 1.6) is sent as `GenericError`.
                 let json = frame.to_json(version).expect("a parsed frame serializes");
                 let reparsed = Frame::parse(&json, version).expect("round trip");
-                assert_eq!(frame, reparsed);
+                let mut expected = frame;
+                if let Frame::CallError { error, .. } | Frame::CallResultError { error, .. } =
+                    &mut expected
+                {
+                    error.code = crate::rpc::ErrorCode::parse(error.code.as_wire(version));
+                }
+                assert_eq!(expected, reparsed);
             }
             Err(error) => {
                 // An error must always be able to say how to answer it.
