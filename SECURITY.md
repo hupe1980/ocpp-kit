@@ -9,8 +9,7 @@ you can, an input that reproduces it (a frame, a capture line, an upgrade reques
 crash file).
 
 You get an acknowledgement within a week. A confirmed vulnerability is fixed in a release
-whose `CHANGELOG.md` entry has a **Security** section, and published as a GitHub security
-advisory once the fixed release is out.
+whose `CHANGELOG.md` entry has a **Security** section.
 
 ## Supported versions
 
