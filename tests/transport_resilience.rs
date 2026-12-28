@@ -431,7 +431,7 @@ async fn concurrent_connections_leave_one_session() {
         .unwrap();
         assert!(csms.session(&identity(&name)).is_some());
     }
-    assert_eq!(csms.len(), 1);
+    eventually("every session is gone", || csms.is_empty()).await;
 }
 
 /// A station that connects and hangs up at once leaves nothing behind.
