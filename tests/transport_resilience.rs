@@ -351,7 +351,13 @@ async fn a_station_does_not_fall_back_to_a_lower_security_profile() {
         .await
         .unwrap()
         .unwrap();
-    drop((socket, secured));
+    drop(socket);
+    // Dropping each connection fails it at once; Windows takes 2 s to report a closed port.
+    tokio::spawn(async move {
+        while let Ok((connection, _)) = secured.accept().await {
+            drop(connection);
+        }
+    });
 
     let (mut removed, mut failures) = (Vec::new(), 0);
     timeout(WAIT, async {
