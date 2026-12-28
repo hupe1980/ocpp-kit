@@ -58,8 +58,9 @@ pub(crate) struct Head {
     pub(crate) start_line: String,
     pub(crate) headers: Vec<(String, String)>,
     /// A header line was not a well-formed `field-line` (RFC 9112 §5): whitespace before the
-    /// colon, an `obs-fold` continuation, no colon, or a name that is not a token. A server
-    /// refuses the request (RFC 9112 §5.1, §5.2).
+    /// colon, an `obs-fold` continuation, no colon, a name that is not a token, or a control
+    /// character in a value or the start line. A server refuses the request (RFC 9112 §5.1,
+    /// §5.2; RFC 9110 §5.5).
     pub(crate) malformed: bool,
     /// Bytes that arrived after the head — the first WebSocket frames.
     pub(crate) rest: Vec<u8>,
@@ -72,7 +73,10 @@ impl Head {
         let mut lines = text.split("\r\n");
         let start_line = lines.next().unwrap_or_default().to_owned();
         let mut headers = Vec::new();
-        let mut malformed = false;
+        // A bare CR, LF or NUL is where two parsers disagree about what was sent, and the Local
+        // Controller passes values on.
+        let has_control = |text: &str| text.bytes().any(|b| b.is_ascii_control() && b != b'\t');
+        let mut malformed = has_control(&start_line);
         for line in lines {
             if line.is_empty() {
                 continue;
@@ -85,7 +89,7 @@ impl Head {
             // and whitespace before the colon. The line is still kept, trimmed: only a
             // server must refuse it (RFC 9112 §5.1), and a client reading a sloppy response
             // is better served by the lenient reading.
-            malformed |= !is_token(name);
+            malformed |= !is_token(name) || has_control(value);
             let name = name.trim();
             if is_token(name) {
                 headers.push((name.to_ascii_lowercase(), value.trim().to_owned()));
@@ -170,7 +174,7 @@ where
             break from + index;
         }
         if buffer.len() > MAX_HEAD {
-            return Err(TransportError::Configuration(
+            return Err(TransportError::Handshake(
                 "the HTTP head is too large".into(),
             ));
         }
@@ -319,7 +323,8 @@ fn is_valid_key(key: &str) -> bool {
 #[non_exhaustive]
 pub enum UpgradeDefect {
     /// The request line is not `method SP target SP HTTP/x.y`, or a header line is malformed:
-    /// whitespace before the colon, a folded line, no colon (RFC 9112 §3, §5.1, §5.2). `400`.
+    /// whitespace before the colon, a folded line, no colon, a control character (RFC 9112 §3,
+    /// §5.1, §5.2; RFC 9110 §5.5). `400`.
     MalformedRequest,
     /// The method is not `GET`. `405` with `Allow: GET`.
     MethodNotAllowed,
@@ -506,21 +511,21 @@ where
         .split_whitespace()
         .nth(1)
         .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| TransportError::Configuration("malformed HTTP response".into()))?;
+        .ok_or_else(|| TransportError::Handshake("malformed HTTP response".into()))?;
     if status != 101 {
         return Err(TransportError::Rejected { status });
     }
     if !response.header_lists("upgrade", "websocket")
         || !response.header_lists("connection", "upgrade")
     {
-        return Err(TransportError::Configuration(
+        return Err(TransportError::Handshake(
             "the server did not switch to the WebSocket protocol".into(),
         ));
     }
     // The accept key proves the response belongs to *this* handshake, and is what stops a
     // confused intermediary from splicing in a cached one.
     if response.header("sec-websocket-accept") != Some(accept_key(&key).as_str()) {
-        return Err(TransportError::Configuration(
+        return Err(TransportError::Handshake(
             "the server's Sec-WebSocket-Accept does not match the key that was sent".into(),
         ));
     }
@@ -532,7 +537,7 @@ where
         .as_deref()
         .and_then(|answered| unoffered_extension(request.extensions, answered))
     {
-        return Err(TransportError::Configuration(format!(
+        return Err(TransportError::Handshake(format!(
             "the server accepted the extension {name:?}, which was not offered"
         )));
     }
@@ -932,12 +937,12 @@ mod tests {
         let error = handshake_answered_with(None, &["permessage-deflate"])
             .await
             .unwrap_err();
-        assert!(matches!(error, TransportError::Configuration(_)), "{error}");
+        assert!(matches!(error, TransportError::Handshake(_)), "{error}");
 
         let error = handshake_answered_with(Some("permessage-deflate"), &["x-unknown"])
             .await
             .unwrap_err();
-        assert!(matches!(error, TransportError::Configuration(_)), "{error}");
+        assert!(matches!(error, TransportError::Handshake(_)), "{error}");
 
         // Also when the unoffered extension is in a second element or a second header line.
         for answer in [
@@ -947,7 +952,7 @@ mod tests {
             let error = handshake_answered_with(Some("permessage-deflate"), answer)
                 .await
                 .unwrap_err();
-            assert!(matches!(error, TransportError::Configuration(_)), "{error}");
+            assert!(matches!(error, TransportError::Handshake(_)), "{error}");
         }
     }
 

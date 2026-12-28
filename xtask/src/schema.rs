@@ -859,6 +859,13 @@ fn tighten(into: &mut Typed, other: &Typed) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (x, y) => x.or(y),
     };
+    into.c.multiple_of = match (into.c.multiple_of, other.c.multiple_of) {
+        (Some(a), Some(b)) => {
+            assert!((a - b).abs() < f64::EPSILON, "two steps for one type");
+            Some(a)
+        }
+        (x, y) => x.or(y),
+    };
     if let (Ty::List(a), Ty::List(b)) = (&mut into.ty, &other.ty) {
         tighten(a, b);
     }
@@ -885,6 +892,7 @@ fn constraints(node: &Value) -> Constraints {
         min_length: u32_of("minLength"),
         minimum: node.get("minimum").and_then(Value::as_f64),
         maximum: node.get("maximum").and_then(Value::as_f64),
+        multiple_of: node.get("multipleOf").and_then(Value::as_f64),
         min_items: u32_of("minItems"),
         max_items: u32_of("maxItems"),
         whole_floats: false,

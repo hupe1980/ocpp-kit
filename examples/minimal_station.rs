@@ -78,7 +78,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // TLS problem — before the station backs off and tries again.
     let mut events = handle.events();
     tokio::spawn(async move {
-        while let Ok(event) = events.recv().await {
+        while let Some(event) = events.recv().await {
             if let Event::ConnectFailed { attempt, error, .. } = event {
                 eprintln!("attempt {attempt} failed: {error}");
             }

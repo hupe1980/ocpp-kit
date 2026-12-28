@@ -16,7 +16,7 @@
 use core::cmp::Ordering;
 use core::fmt;
 use core::hash::{Hash, Hasher};
-use core::ops::{Add, AddAssign, Div, Mul, Neg, Sub, SubAssign};
+use core::ops::{Add, AddAssign, Mul, Neg, Sub, SubAssign};
 use core::str::FromStr;
 
 use serde::{Deserialize, Serialize};
@@ -639,9 +639,8 @@ impl Decimal {
         let mut magnitude: u128 = 0;
         let mut fraction_digits: i64 = 0;
         let mut skipped_integer_digits: i64 = 0;
-        let mut round_digit: u8 = 0;
+        // Whether a digit that is not zero was dropped for want of room in the accumulator.
         let mut sticky = false;
-        let mut dropped_any = false;
         let mut seen_digit = false;
         let mut seen_point = false;
 
@@ -666,30 +665,17 @@ impl Decimal {
                     fraction_digits += 1;
                 }
             } else {
-                // No room left in the accumulator: the digit only decides the rounding.
+                // No room left. The accumulator holds twice the digits a mantissa can, so what
+                // follows only decides whether a half is exactly one.
                 if !seen_point {
                     skipped_integer_digits += 1;
                 }
-                if dropped_any {
-                    if digit != 0 {
-                        sticky = true;
-                    }
-                } else {
-                    round_digit = digit;
-                    dropped_any = true;
-                }
+                sticky |= digit != 0;
             }
             i += 1;
         }
         if !seen_digit {
             return Err(ParseDecimalError::Invalid);
-        }
-        let mut rounded_off = false;
-        if dropped_any {
-            if round_digit > 5 || (round_digit == 5 && (sticky || magnitude % 2 == 1)) {
-                magnitude += 1;
-            }
-            rounded_off = true;
         }
 
         let mut exponent: i64 = 0;
@@ -748,29 +734,32 @@ impl Decimal {
             };
             magnitude = scaled;
             scale = 0;
-        } else if scale > Self::MAX_SCALE as i64 {
-            let drop = scale - Self::MAX_SCALE as i64;
-            if drop > 39 {
-                magnitude = 0;
-            } else {
-                let dropped = drop as u32;
-                magnitude = round_off(magnitude, dropped, false);
-            }
-            scale = Self::MAX_SCALE as i64;
-            rounded_off = true;
         }
 
-        // Whatever is left has to fit an i64, which may cost further fraction digits.
-        while magnitude > i64::MAX as u128 {
-            if scale == 0 {
-                return Err(ParseDecimalError::Overflow);
+        // How many digits have to go for the scale to be representable and the mantissa to fit,
+        // found first so that the value is rounded once: rounding 0.…449 to 0.…45 and that to
+        // 0.…5 would be a digit off.
+        let mut drop = if scale > Self::MAX_SCALE as i64 {
+            scale - Self::MAX_SCALE as i64
+        } else {
+            0
+        };
+        let rounded = loop {
+            let rounded = if drop > 38 {
+                0
+            } else {
+                round_off(magnitude, drop as u32, sticky)
+            };
+            if rounded <= i64::MAX as u128 {
+                break rounded;
             }
-            magnitude = round_off(magnitude, 1, false);
-            scale -= 1;
-            rounded_off = true;
+            drop += 1;
+        };
+        if drop > scale {
+            return Err(ParseDecimalError::Overflow);
         }
-        let _ = rounded_off;
-        let mantissa = magnitude as i64;
+        scale -= drop;
+        let mantissa = rounded as i64;
         Ok(Self {
             mantissa: if negative { -mantissa } else { mantissa },
             scale: scale as u8,
@@ -1000,21 +989,6 @@ macro_rules! binary_op {
 binary_op!(Add, add, checked_add, "addition");
 binary_op!(Sub, sub, checked_sub, "subtraction");
 binary_op!(Mul, mul, checked_mul, "multiplication");
-
-impl Div for Decimal {
-    type Output = Decimal;
-
-    /// Division at [`Decimal::MAX_SCALE`], rounded half to even.
-    ///
-    /// # Panics
-    ///
-    /// On division by zero or overflow. [`Decimal::checked_div`] takes the scale to round at
-    /// and returns `None` instead, which is what production code should use.
-    fn div(self, rhs: Decimal) -> Decimal {
-        self.checked_div(rhs, Decimal::MAX_SCALE)
-            .expect("Decimal division by zero or overflow")
-    }
-}
 
 impl Neg for Decimal {
     type Output = Decimal;
@@ -1505,5 +1479,29 @@ mod tests {
             state.hash_one(Decimal::ZERO),
             state.hash_one(decimal!(0.000))
         );
+    }
+
+    /// Rounded once: `…49` rounds down, though rounding it to `…5` first would round up.
+    #[test]
+    fn excess_digits_are_rounded_once() {
+        for (text, expected) in [
+            ("0.12345678901234567849", "0.123456789012345678"),
+            ("0.1234567890123456785", "0.123456789012345678"),
+            (
+                "0.12345678901234567850000000000000000000000000000001",
+                "0.123456789012345679",
+            ),
+            // Twenty digits: the last goes, and so does the one the mantissa has no room for.
+            ("12.345678901234567849", "12.34567890123456785"),
+            ("9.9999999999999999949", "9.99999999999999999"),
+        ] {
+            let parsed: Decimal = text.parse().unwrap();
+            let expected: Decimal = expected.parse().unwrap();
+            assert_eq!(
+                parsed.compare(expected),
+                Ordering::Equal,
+                "{text} became {parsed}"
+            );
+        }
     }
 }

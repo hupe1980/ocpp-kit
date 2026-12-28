@@ -279,8 +279,11 @@ impl<'a> Frame<'a> {
 
         Ok(match message_type {
             MessageTypeId::Call | MessageTypeId::Send => {
-                let action = string_at(&elements, 2)
-                    .ok_or(FrameError::UnreadableAction { id: id.clone() })?;
+                let action =
+                    string_at(&elements, 2).ok_or_else(|| FrameError::UnreadableAction {
+                        message_type,
+                        id: id.clone(),
+                    })?;
                 let payload = Cow::Borrowed(elements[3]);
                 if message_type == MessageTypeId::Call {
                     Frame::Call {
@@ -301,8 +304,11 @@ impl<'a> Frame<'a> {
                 payload: Cow::Borrowed(elements[2]),
             },
             MessageTypeId::CallError | MessageTypeId::CallResultError => {
-                let code = string_at(&elements, 2)
-                    .ok_or_else(|| FrameError::UnreadableErrorCode { id: id.clone() })?;
+                let code =
+                    string_at(&elements, 2).ok_or_else(|| FrameError::UnreadableErrorCode {
+                        message_type,
+                        id: id.clone(),
+                    })?;
                 let description = string_at(&elements, 3).unwrap_or_default();
                 let details = match elements.get(4) {
                     Some(raw) => Cow::Borrowed(*raw),
@@ -453,12 +459,16 @@ pub enum FrameError {
     },
     /// The action element is not a JSON string.
     UnreadableAction {
-        /// The id to answer with.
+        /// `CALL` or `SEND`: only a `CALL` is answered.
+        message_type: MessageTypeId,
+        /// The id the frame carried.
         id: MessageId,
     },
     /// The error-code element is not a JSON string.
     UnreadableErrorCode {
-        /// The id to answer with.
+        /// `CALLERROR` or `CALLRESULTERROR`. Neither is answered.
+        message_type: MessageTypeId,
+        /// The id the frame carried.
         id: MessageId,
     },
 }
@@ -486,7 +496,20 @@ impl FrameError {
         match self {
             FrameError::WrongArity { message_type, .. }
             | FrameError::MessageTypeNotInVersion { message_type, .. }
-            | FrameError::UnreadableMessageId { message_type } => Some(*message_type),
+            | FrameError::UnreadableMessageId { message_type }
+            | FrameError::UnreadableAction { message_type, .. }
+            | FrameError::UnreadableErrorCode { message_type, .. } => Some(*message_type),
+            FrameError::NotAnArray | FrameError::UnknownMessageType { .. } => None,
+        }
+    }
+
+    /// The `MessageId` of the frame that failed to parse, when it could be read.
+    #[must_use]
+    pub fn id(&self) -> Option<&MessageId> {
+        match self {
+            FrameError::UnreadableAction { id, .. }
+            | FrameError::UnreadableErrorCode { id, .. }
+            | FrameError::WrongArity { id: Some(id), .. } => Some(id),
             _ => None,
         }
     }
@@ -547,12 +570,7 @@ impl FrameError {
     /// otherwise (Part 4 §4.2.3).
     #[must_use]
     pub fn reply_id(&self) -> MessageId {
-        match self {
-            FrameError::UnreadableAction { id }
-            | FrameError::UnreadableErrorCode { id }
-            | FrameError::WrongArity { id: Some(id), .. } => id.clone(),
-            _ => MessageId::unreadable(),
-        }
+        self.id().cloned().unwrap_or_else(MessageId::unreadable)
     }
 }
 

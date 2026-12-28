@@ -234,15 +234,15 @@ pub struct Record {
     pub stopped_reason: Option<String>,
     /// The reading the transaction started at.
     ///
-    /// The `Started` event's, whenever one arrives — not merely the first reading seen. The
-    /// two differ exactly when events arrive out of order, which is the case this ledger
-    /// exists to survive.
+    /// The `Started` event's, whenever one arrives; without one, that of the event with the
+    /// lowest `seqNo` — not merely the first reading seen. The two differ exactly when events
+    /// arrive out of order, which is the case this ledger exists to survive.
     pub meter_start_wh: Option<Decimal>,
     /// The reading the transaction ended at.
     ///
-    /// The `Ended` event's once it has arrived; before that, the latest reading seen. A
-    /// straggling `Updated` that turns up afterwards does not overwrite it, or the billed
-    /// energy would shrink — and could go negative — as late events landed.
+    /// The `Ended` event's once it has arrived; without one, that of the event with the highest
+    /// `seqNo`. A straggling `Updated` overwrites neither, or the billed energy would shrink —
+    /// and could go negative — as late events landed.
     pub meter_stop_wh: Option<Decimal>,
     /// Every signed meter value the transaction's events carried, in arrival order.
     ///
@@ -262,6 +262,10 @@ pub struct Record {
     /// a retry by.
     unsequenced: BTreeSet<(EventKind, DateTime)>,
     highest: i32,
+    /// The `seqNo` of the `Updated` event that supplied `meter_start_wh` and `meter_stop_wh`;
+    /// `None` when the `Started` and `Ended` events did, which no `Updated` displaces.
+    start_from: Option<i32>,
+    stop_from: Option<i32>,
 }
 
 impl Record {
@@ -386,7 +390,6 @@ impl core::fmt::Display for RegisterDelta<'_> {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Ledger {
     records: BTreeMap<(Identity, String), Record>,
-    next_seq: BTreeMap<(Identity, String), i32>,
 }
 
 /// The whole state of a [`Ledger`], in a form `serde` can write anywhere — JSON included,
@@ -395,7 +398,6 @@ pub struct Ledger {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LedgerSnapshot {
     records: Vec<Record>,
-    next_seq: Vec<(Identity, String, i32)>,
 }
 
 impl Ledger {
@@ -410,11 +412,6 @@ impl Ledger {
     pub fn snapshot(&self) -> LedgerSnapshot {
         LedgerSnapshot {
             records: self.records.values().cloned().collect(),
-            next_seq: self
-                .next_seq
-                .iter()
-                .map(|((identity, transaction), seq)| (identity.clone(), transaction.clone(), *seq))
-                .collect(),
         }
     }
 
@@ -431,11 +428,6 @@ impl Ledger {
                         record,
                     )
                 })
-                .collect(),
-            next_seq: snapshot
-                .next_seq
-                .into_iter()
-                .map(|(identity, transaction, seq)| ((identity, transaction), seq))
                 .collect(),
         }
     }
@@ -496,6 +488,8 @@ impl Ledger {
             seen: BTreeSet::new(),
             unsequenced: BTreeSet::new(),
             highest: -1,
+            start_from: None,
+            stop_from: None,
         });
 
         if record.seen.contains(&event.seq_no) {
@@ -522,21 +516,27 @@ impl Ledger {
             record.id_token.get_or_insert_with(|| token.clone());
         }
         if let Some(wh) = event.meter_wh {
-            // `Started` and `Ended` are authoritative for their own end of the transaction;
-            // an `Updated` only fills a gap neither has filled. Letting an `Updated` overwrite
-            // either would make the billed energy depend on arrival order, and a straggler
-            // after the `Ended` could make it negative.
-            match event.kind {
-                EventKind::Started => record.meter_start_wh = Some(wh),
-                EventKind::Ended => record.meter_stop_wh = Some(wh),
-                EventKind::Updated => {
-                    if record.meter_start_wh.is_none() {
-                        record.meter_start_wh = Some(wh);
-                    }
-                    if !after_end {
-                        record.meter_stop_wh = Some(wh);
-                    }
-                }
+            // `Started` and `Ended` are authoritative for their own end of the transaction. An
+            // `Updated` stands in by its `seqNo`, so the billed energy does not depend on the
+            // order the events arrive in.
+            let seq = event.seq_no;
+            if event.kind == EventKind::Started {
+                record.meter_start_wh = Some(wh);
+                record.start_from = None;
+            } else if event.kind == EventKind::Updated
+                && (record.meter_start_wh.is_none() || record.start_from.is_some_and(|s| seq < s))
+            {
+                record.meter_start_wh = Some(wh);
+                record.start_from = Some(seq);
+            }
+            if event.kind == EventKind::Ended {
+                record.meter_stop_wh = Some(wh);
+                record.stop_from = None;
+            } else if event.kind == EventKind::Updated
+                && (record.meter_stop_wh.is_none() || record.stop_from.is_some_and(|s| seq > s))
+            {
+                record.meter_stop_wh = Some(wh);
+                record.stop_from = Some(seq);
             }
         }
         match event.kind {
@@ -562,17 +562,12 @@ impl Ledger {
     pub fn ingest_unsequenced(&mut self, event: &TransactionEvent) -> Ingested {
         let key = (event.identity.clone(), event.transaction_id.clone());
         let mark = (event.kind, event.timestamp);
-        if self
-            .records
-            .get(&key)
-            .is_some_and(|record| record.unsequenced.contains(&mark))
-        {
+        let record = self.records.get(&key);
+        if record.is_some_and(|record| record.unsequenced.contains(&mark)) {
             return Ingested::Duplicate;
         }
-        let seq = self.next_seq.entry(key.clone()).or_insert(0);
         let mut event = event.clone();
-        event.seq_no = *seq;
-        *seq += 1;
+        event.seq_no = record.map_or(0, |record| record.highest.saturating_add(1));
         let outcome = self.ingest(&event);
         if let Some(record) = self.records.get_mut(&key) {
             record.unsequenced.insert(mark);
@@ -867,5 +862,43 @@ mod tests {
         assert_eq!(ledger.prune_ended_before(at(1000)), 1);
         assert_eq!(ledger.len(), 1);
         assert!(ledger.transaction(&station(), "tx-2").is_some());
+    }
+
+    /// Without a `Started` and an `Ended`, the readings of the lowest and highest `seqNo` stand
+    /// in for them, in whatever order they arrive.
+    #[test]
+    fn updates_supply_the_registers_by_their_seq_no() {
+        let mut ledger = Ledger::new();
+        for (seq, wh) in [(2, 2000), (3, 3000), (1, 1000)] {
+            let _ = ledger.ingest(&event(seq, EventKind::Updated).with_meter(wh));
+        }
+        let registers = |ledger: &Ledger| {
+            let record = ledger.transaction(&station(), "tx-1").unwrap();
+            (record.meter_start_wh, record.meter_stop_wh)
+        };
+        assert_eq!(
+            registers(&ledger),
+            (Some(decimal!(1000)), Some(decimal!(3000)))
+        );
+
+        // An `Ended` without a register leaves the end open to a later straggler…
+        let _ = ledger.ingest(&event(5, EventKind::Ended));
+        let _ = ledger.ingest(&event(4, EventKind::Updated).with_meter(4000));
+        assert_eq!(registers(&ledger).1, Some(decimal!(4000)));
+        // …and the `Started` is authoritative for its end.
+        let _ = ledger.ingest(&event(0, EventKind::Started).with_meter(500));
+        assert_eq!(registers(&ledger).0, Some(decimal!(500)));
+    }
+
+    #[test]
+    fn pruning_leaves_nothing_of_an_unsequenced_transaction() {
+        let mut ledger = Ledger::new();
+        let start = TransactionEvent::new(station(), "42", 0, EventKind::Started, at(0));
+        let stop = TransactionEvent::new(station(), "42", 0, EventKind::Ended, at(60));
+        let _ = ledger.ingest_unsequenced(&start);
+        let _ = ledger.ingest_unsequenced(&stop);
+        assert_eq!(ledger.prune_ended_before(at(120)), 1);
+        assert_eq!(ledger, Ledger::new());
+        assert_eq!(ledger.snapshot(), LedgerSnapshot::default());
     }
 }

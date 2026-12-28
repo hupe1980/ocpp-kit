@@ -63,7 +63,6 @@ use crate::version::Version;
 /// assert!(not_a_number.to_v1_6().is_err());
 /// # Ok::<(), ocpp_kit::smart_charging::ConversionError>(())
 /// ```
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ConversionError {
@@ -256,6 +255,7 @@ mod v1_6_wire {
         ConversionError, Period, Profile, ProfileKind, Purpose, RateUnit, Recurrency, Schedule,
         ToString, Vec, Version, kind_name, to_i32,
     };
+    use crate::types::Decimal;
     use crate::v1_6;
 
     enum_mappings!(v1_6, Version::V1_6, {
@@ -264,8 +264,27 @@ mod v1_6_wire {
         TxProfile <=> TxProfile,
     });
 
+    /// 1.6 §7.13: a rate "accepts at most one digit fraction". A limit is cut, never raised.
+    fn one_decimal(rate: Decimal, field: &'static str) -> Result<Decimal, ConversionError> {
+        rate.trunc_to(1)
+            .ok_or(ConversionError::OutOfRange { field })
+    }
+
+    /// As [`one_decimal`], but never below `rate`: the least an EV can use.
+    fn least_one_decimal(rate: Decimal, field: &'static str) -> Result<Decimal, ConversionError> {
+        let cut = one_decimal(rate, field)?;
+        if cut < rate {
+            cut.checked_add(Decimal::new(1, 1))
+                .ok_or(ConversionError::OutOfRange { field })
+        } else {
+            Ok(cut)
+        }
+    }
+
     impl Profile {
         /// This profile as an OCPP 1.6 `ChargingProfile`.
+        ///
+        /// 1.6 rates have one decimal: a limit is cut to it, `minChargingRate` raised to it.
         ///
         /// # Errors
         ///
@@ -287,7 +306,7 @@ mod v1_6_wire {
                 }
                 let mut wire = v1_6::ChargingSchedulePeriod::new(
                     to_i32(period.start_period, "startPeriod")?,
-                    period.limit,
+                    one_decimal(period.limit, "limit")?,
                 );
                 wire.number_phases = period.number_phases;
                 periods.push(wire);
@@ -299,7 +318,10 @@ mod v1_6_wire {
                 .map(|d| to_i32(d, "duration"))
                 .transpose()?;
             wire_schedule.start_schedule = schedule.start;
-            wire_schedule.min_charging_rate = schedule.min_charging_rate;
+            wire_schedule.min_charging_rate = schedule
+                .min_charging_rate
+                .map(|rate| least_one_decimal(rate, "minChargingRate"))
+                .transpose()?;
 
             let mut profile = v1_6::ChargingProfile::new(
                 self.id,

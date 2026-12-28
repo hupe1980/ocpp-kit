@@ -102,7 +102,7 @@ pub enum ViolationKind {
     UnknownEnumValue,
     /// A member that the schema does not define was present.
     ///
-    /// → `PropertyConstraintViolation`, unless
+    /// → `ProtocolError`, unless
     /// [`DecodeOptions::unknown_fields`](crate::decode::DecodeOptions::unknown_fields)
     /// says to ignore it.
     UnknownField,
@@ -352,6 +352,21 @@ pub fn range(
                 format!("maximum {max} violated (got {value})"),
             );
         }
+    }
+}
+
+/// `multipleOf`: whether `value` is a whole number of `step`s, exactly.
+pub fn multiple_of(value: Decimal, step: Decimal, path: &ValidationPath, out: &mut Violations) {
+    // At a common scale, a mantissa and its factor of at most 10^18 fit an i128.
+    let scale = u32::from(value.scale().max(step.scale()));
+    let at_scale =
+        |d: Decimal| i128::from(d.mantissa()) * 10_i128.pow(scale - u32::from(d.scale()));
+    if at_scale(value).checked_rem(at_scale(step)) != Some(0) {
+        out.push(
+            path,
+            ViolationKind::Property,
+            format!("multipleOf {step} violated (got {value})"),
+        );
     }
 }
 

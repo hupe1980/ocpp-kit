@@ -177,7 +177,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             AuthOutcome::accept()
         })
-        .handler(SharedHandler(handler.clone()))
+        .handler(Arc::clone(&handler))
         // 120 messages a minute per station, 30 back to back for the boot burst. Over it, a
         // call is answered SecurityError before the handler runs.
         .message_rate(RateLimit::per_minute(120)?.with_burst(30)?)
@@ -188,14 +188,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut events = csms.handle().events();
     tokio::spawn(async move {
-        while let Ok(event) = events.recv().await {
+        while let Some(event) = events.recv().await {
             match event {
                 SessionEvent::Opened {
                     identity, version, ..
                 } => {
                     println!("+ {identity} speaks OCPP {version}");
                 }
-                SessionEvent::Closed { identity, reason } => println!("- {identity}: {reason}"),
+                SessionEvent::Closed {
+                    identity, reason, ..
+                } => println!("- {identity}: {reason}"),
                 SessionEvent::RateLimited { identity } => println!("! {identity} is over its rate"),
                 other => println!("  {other:?}"),
             }
@@ -205,17 +207,4 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("CSMS listening on 127.0.0.1:9000");
     csms.serve().await?;
     Ok(())
-}
-
-/// Lets `main` keep a reference to the handler it installed.
-struct SharedHandler(Arc<MyCsms>);
-
-impl Handler for SharedHandler {
-    fn on_request(
-        &self,
-        ctx: Ctx,
-        request: IncomingRequest,
-    ) -> BoxFuture<'_, Result<Box<RawValue>, CallError>> {
-        self.0.on_request(ctx, request)
-    }
 }

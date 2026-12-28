@@ -23,6 +23,8 @@ use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
+use super::name;
+
 /// What `ChangeConfiguration` answers (`ConfigurationStatus`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -71,6 +73,8 @@ impl ValueType {
 pub enum Access {
     /// Reported, never written.
     ReadOnly,
+    /// Writable, in effect immediately, and never read back: reported without its value.
+    WriteOnly,
     /// Writable, in effect immediately.
     ReadWrite,
     /// Writable, in effect after a reboot.
@@ -93,10 +97,35 @@ pub struct Key {
     pub value: Option<String>,
 }
 
-/// The registry of a station's 1.6 configuration keys.
+/// The registry of a station's 1.6 configuration keys. Key names are a `CiString`: a lookup
+/// ignores case.
 #[derive(Clone, Debug, Default)]
 pub struct ConfigurationKeys {
-    keys: BTreeMap<&'static str, Key>,
+    keys: BTreeMap<Name, Key>,
+}
+
+/// A key name as 1.6 compares it.
+#[derive(Clone, Debug)]
+struct Name(String);
+
+name::caseless!(Name, |key, state| {
+    name::hash(&key.0, state);
+});
+
+impl Name {
+    fn compare(&self, other: &Self) -> core::cmp::Ordering {
+        name::compare(&self.0, &other.0)
+    }
+
+    fn is(&self, name: &str) -> bool {
+        self.0.eq_ignore_ascii_case(name)
+    }
+}
+
+impl From<&str> for Name {
+    fn from(name: &str) -> Self {
+        Self(name.to_owned())
+    }
 }
 
 impl ConfigurationKeys {
@@ -115,19 +144,19 @@ impl ConfigurationKeys {
     pub fn with_defaults() -> Self {
         let mut keys = BTreeMap::new();
         for key in defaults() {
-            keys.insert(key.name, key);
+            keys.insert(key.name.into(), key);
         }
         Self { keys }
     }
 
     /// Declares (or replaces) a key.
     pub fn declare(&mut self, key: Key) {
-        self.keys.insert(key.name, key);
+        self.keys.insert(key.name.into(), key);
     }
 
     /// Removes a key, so the station reports it as unknown.
     pub fn remove(&mut self, name: &str) {
-        self.keys.retain(|key, _| *key != name);
+        self.keys.remove(&name.into());
     }
 
     /// How many keys are declared.
@@ -142,32 +171,34 @@ impl ConfigurationKeys {
         self.keys.is_empty()
     }
 
-    /// Reads a key's value.
+    /// Reads a key, for the station's own use: a [`WriteOnly`](Access::WriteOnly) one comes with
+    /// its value. What the CSMS may see is [`report`](Self::report).
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&Key> {
-        self.keys.get(name)
+        self.keys.get(&name.into())
     }
 
     /// Applies a `ChangeConfiguration`.
     pub fn set(&mut self, name: &str, value: &str) -> ConfigurationStatus {
-        let Some(key) = self.keys.get_mut(name) else {
+        let name = Name::from(name);
+        let Some(key) = self.keys.get(&name) else {
             return ConfigurationStatus::NotSupported;
         };
         if key.access == Access::ReadOnly || !key.value_type.accepts(value) {
             return ConfigurationStatus::Rejected;
         }
-        if name == "SecurityProfile" && !self.security_profile_change_allowed(value) {
+        if name.is("SecurityProfile") && !self.security_profile_change_allowed(value) {
             return ConfigurationStatus::Rejected;
         }
         // Whitepaper A00.FR.205: 16–20 octets, hexadecimal. A key the station could not
         // present would lock it out at the next connect; A01's failure postcondition is to
         // refuse and "keep using the old credentials".
-        if name == "AuthorizationKey"
+        if name.is("AuthorizationKey")
             && crate::credentials::authorization_key_octets(value).is_err()
         {
             return ConfigurationStatus::Rejected;
         }
-        let Some(key) = self.keys.get_mut(name) else {
+        let Some(key) = self.keys.get_mut(&name) else {
             return ConfigurationStatus::NotSupported;
         };
         key.value = Some(value.to_owned());
@@ -198,14 +229,12 @@ impl ConfigurationKeys {
             return false;
         }
         let current = self
-            .keys
             .get("SecurityProfile")
             .and_then(|key| key.value.as_deref())
             .and_then(|value| value.trim().parse::<u8>().ok())
             .unwrap_or(1);
         if requested > current {
             let has_key = self
-                .keys
                 .get("AuthorizationKey")
                 .and_then(|key| key.value.as_deref())
                 .is_some_and(|key| !key.is_empty());
@@ -215,7 +244,6 @@ impl ConfigurationKeys {
             return requested == 1;
         }
         let downgrade_allowed = self
-            .keys
             .get("AllowSecurityProfileDowngrade")
             .and_then(|key| key.value.as_deref())
             .is_some_and(|value| value.eq_ignore_ascii_case("true"));
@@ -226,17 +254,25 @@ impl ConfigurationKeys {
     ///
     /// With no `requested` keys, every declared key is returned. Otherwise the result is
     /// split into the keys that are known and the names that are not — which is exactly the
-    /// `configurationKey` / `unknownKey` split the response has.
+    /// `configurationKey` / `unknownKey` split the response has. A
+    /// [`WriteOnly`](Access::WriteOnly) key comes without its value.
     #[must_use]
-    pub fn report<'a>(&'a self, requested: &[&str]) -> (Vec<&'a Key>, Vec<String>) {
+    pub fn report(&self, requested: &[&str]) -> (Vec<Key>, Vec<String>) {
+        let visible = |key: &Key| Key {
+            value: key
+                .value
+                .clone()
+                .filter(|_| key.access != Access::WriteOnly),
+            ..*key
+        };
         if requested.is_empty() {
-            return (self.keys.values().collect(), Vec::new());
+            return (self.keys.values().map(visible).collect(), Vec::new());
         }
         let mut known = Vec::new();
         let mut unknown = Vec::new();
         for name in requested {
-            match self.keys.get(*name) {
-                Some(key) => known.push(key),
+            match self.get(name) {
+                Some(key) => known.push(visible(key)),
                 None => unknown.push((*name).to_string()),
             }
         }
@@ -267,7 +303,7 @@ fn with(mut key: Key, value: &str) -> Key {
 /// The standard 1.6 configuration keys, by feature profile.
 #[allow(clippy::too_many_lines)]
 fn defaults() -> Vec<Key> {
-    use Access::{ReadOnly, ReadWrite, RebootRequired};
+    use Access::{ReadOnly, ReadWrite, RebootRequired, WriteOnly};
     use ValueType::{Boolean, CsvList, Integer, Text};
     alloc::vec![
         // --- Core ------------------------------------------------------------
@@ -440,8 +476,7 @@ fn defaults() -> Vec<Key> {
             "10"
         ),
         // --- Security (Whitepaper edition 4) ---------------------------------
-        // Write-only in the specification: the key is set, never read back.
-        key("AuthorizationKey", ReadWrite, Text, "Security"),
+        key("AuthorizationKey", WriteOnly, Text, "Security"),
         with(key("SecurityProfile", ReadWrite, Integer, "Security"), "1"),
         // Edition 4 §7.8: 3 → 2 only while this is true; never down to 1.
         with(
@@ -612,5 +647,44 @@ mod tests {
         let (known, unknown) = config.report(&["ReserveConnectorZeroSupported"]);
         assert!(known.is_empty(), "{known:?}");
         assert_eq!(unknown.len(), 1);
+    }
+
+    /// Whitepaper §7: `AuthorizationKey` has accessibility W — `GetConfiguration` names it and
+    /// keeps the password to itself.
+    #[test]
+    fn the_authorization_key_is_never_reported() {
+        let mut config = ConfigurationKeys::with_defaults();
+        let secret = "00112233445566778899aabbccddeeff";
+        assert_eq!(
+            config.set("AuthorizationKey", secret),
+            ConfigurationStatus::Accepted
+        );
+        for requested in [&["authorizationkey"][..], &[]] {
+            let (known, _) = config.report(requested);
+            let key = known
+                .iter()
+                .find(|key| key.name == "AuthorizationKey")
+                .unwrap();
+            assert_eq!(key.value, None);
+        }
+        assert_eq!(
+            config.get("AuthorizationKey").unwrap().value.as_deref(),
+            Some(secret)
+        );
+    }
+
+    /// A key is a `CiString50Type`.
+    #[test]
+    fn keys_are_found_in_any_case() {
+        use ConfigurationStatus::{Accepted, Rejected};
+        let mut config = ConfigurationKeys::with_defaults();
+        assert_eq!(config.set("heartbeatinterval", "600"), Accepted);
+        assert_eq!(
+            config.get("HeartbeatInterval").unwrap().value.as_deref(),
+            Some("600")
+        );
+        // Another spelling is not a way around the rules for a key.
+        assert_eq!(config.set("AUTHORIZATIONKEY", "zz"), Rejected);
+        assert_eq!(config.set("securityprofile", "0"), Rejected);
     }
 }

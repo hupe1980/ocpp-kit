@@ -16,18 +16,21 @@
 //! [`DecodeOptions`] additionally carries the leniency knobs that make it possible to talk to
 //! the substantial share of field devices that do not follow the schemas. Leniency is
 //! implemented as a bounded *repair loop*: the strict parse runs first, and only when it
-//! fails is the offending member — identified by path — rewritten and the parse retried. A
+//! fails is the offending member — identified by path, in every element of the arrays around
+//! it — rewritten in the text and the parse retried. A
 //! conforming payload therefore costs exactly one strict parse.
 
 use alloc::borrow::ToOwned;
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
-use core::fmt;
+use core::fmt::{self, Write as _};
 
 use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 
+use crate::decimal::Decimal;
 use crate::validate::{Validate, ViolationKind};
 
 /// How to treat enumeration values the schema does not define.
@@ -115,8 +118,6 @@ pub struct DecodeOptions {
     /// gets for free. OCPP sets no limit of its own, and `NotifyReport` and
     /// `GetCompositeSchedule` payloads can be large, so the default is generous.
     pub max_payload_size: usize,
-    /// Upper bound on the number of leniency repairs applied to one payload.
-    pub max_repairs: usize,
 }
 
 impl Default for DecodeOptions {
@@ -141,7 +142,6 @@ impl DecodeOptions {
             numeric_strings: NumericStrings::Reject,
             whole_floats: WholeFloats::Reject,
             max_payload_size: 1024 * 1024,
-            max_repairs: 32,
         }
     }
 
@@ -169,7 +169,6 @@ impl DecodeOptions {
             numeric_strings: NumericStrings::Coerce,
             whole_floats: WholeFloats::Coerce,
             max_payload_size: 1024 * 1024,
-            max_repairs: 32,
         }
     }
 
@@ -212,13 +211,6 @@ impl DecodeOptions {
     #[must_use]
     pub const fn with_whole_floats(mut self, policy: WholeFloats) -> Self {
         self.whole_floats = policy;
-        self
-    }
-
-    /// Sets the maximum number of leniency repairs applied to one payload.
-    #[must_use]
-    pub const fn with_max_repairs(mut self, repairs: usize) -> Self {
-        self.max_repairs = repairs;
         self
     }
 
@@ -437,6 +429,8 @@ pub fn decode_payload_reporting<T: DeserializeOwned + serde::Serialize + Validat
             ),
         ));
     }
+    // Part 4 §4.1.5: "null or an empty object {}" both mean that there is no payload.
+    let text = if text == "null" { "{}" } else { text };
     // Part 4 §4.2.1: the payload of a CALL / CALLRESULT is a JSON object.
     if !text.trim_start().starts_with('{') {
         return Err(DecodeError::new(
@@ -515,7 +509,7 @@ fn parse<T: DeserializeOwned>(text: &str) -> Result<T, DecodeError> {
 /// mapping is pinned by tests (see the module's unit tests) — a `serde` change that altered
 /// the wording would fail CI rather than silently downgrade every error to `FormatViolation`.
 fn classify(error: &serde_path_to_error::Error<serde_json::Error>) -> DecodeError {
-    let path = pointer_from(&error.path().to_string());
+    let path = pointer_from(error.path());
     let inner = error.inner();
     let message = inner.to_string();
     let kind = match inner.classify() {
@@ -548,15 +542,24 @@ fn classify(error: &serde_path_to_error::Error<serde_json::Error>) -> DecodeErro
     DecodeError::new(kind, path, reason)
 }
 
-/// `serde_path_to_error` renders paths as `a.b.0.c`; OCPP error details use JSON pointers.
-fn pointer_from(path: &str) -> String {
-    if path.is_empty() || path == "." {
-        return String::new();
-    }
-    let mut out = String::with_capacity(path.len() + 1);
-    for segment in path.split('.') {
-        out.push('/');
-        out.push_str(&segment.replace('~', "~0").replace('/', "~1"));
+/// Renders the path to a failure as the JSON pointer OCPP error details use.
+fn pointer_from(path: &serde_path_to_error::Path) -> String {
+    use serde_path_to_error::Segment;
+
+    let mut out = String::new();
+    for segment in path {
+        match segment {
+            Segment::Seq { index } => {
+                let _ = write!(out, "/{index}");
+            }
+            // A `Decimal` reads its token through `serde_json`'s one-entry raw-value map,
+            // which is not a member of the payload.
+            Segment::Map { key } if key.starts_with("$serde_json::") => {}
+            Segment::Map { key } => {
+                let _ = write!(out, "/{}", key.replace('~', "~0").replace('/', "~1"));
+            }
+            Segment::Enum { .. } | Segment::Unknown => {}
+        }
     }
     out
 }
@@ -565,118 +568,169 @@ fn pointer_from(path: &str) -> String {
 // Leniency repairs
 // ---------------------------------------------------------------------------
 
-/// Re-parses `text` after rewriting the member the strict parse tripped over, repeating for
-/// as long as progress is made and `options.max_repairs` allows.
+/// How often one payload is parsed again.
+///
+/// Each pass settles one member of the schema for every element of the arrays it sits in, so
+/// this bounds how many *different* members of a message may be wrong, not how long its
+/// arrays may be.
+const MAX_REPAIR_PASSES: usize = 32;
+
+/// Parses `text` again after rewriting the member the strict parse tripped over, for as long
+/// as that makes progress.
+///
+/// The rewrite happens in the text rather than in a parsed document, so every number that
+/// needed no repair keeps the digits it was sent with.
 fn repair_and_parse<T: DeserializeOwned>(
     text: &str,
     options: &DecodeOptions,
     first: &DecodeError,
     repairs: &mut Vec<Repair>,
 ) -> Result<T, DecodeError> {
-    let mut json: serde_json::Value = serde_json::from_str(text)
-        .map_err(|error| DecodeError::new(DecodeErrorKind::Format, "", error.to_string()))?;
-
+    let mut text = text.to_owned();
     let mut error = first.clone();
-    for _ in 0..options.max_repairs {
-        let Some(kind) = apply_repair(&mut json, &error, options) else {
+    for _ in 0..MAX_REPAIR_PASSES {
+        let segments: Vec<String> = error
+            .path
+            .split('/')
+            .skip(1)
+            .map(|segment| segment.replace("~1", "/").replace("~0", "~"))
+            .collect();
+        let mut edits = Vec::new();
+        find_repairs(&text, 0, &segments, "", &error, options, &mut edits);
+        if edits.is_empty() {
             return Err(error);
-        };
-        repairs.push(Repair {
-            pointer: error.path.clone(),
-            kind,
-        });
-        match serde_path_to_error::deserialize::<_, T>(&json) {
+        }
+        let mut repaired = String::with_capacity(text.len());
+        let mut copied = 0;
+        for edit in edits {
+            repaired.push_str(&text[copied..edit.at]);
+            repaired.push_str(&edit.token);
+            copied = edit.at + edit.len;
+            repairs.push(edit.repair);
+        }
+        repaired.push_str(&text[copied..]);
+        text = repaired;
+        match parse(&text) {
             Ok(value) => return Ok(value),
-            Err(next) => {
-                let next = classify(&next);
-                if next == error {
-                    return Err(next);
-                }
-                error = next;
-            }
+            Err(next) => error = next,
         }
     }
     Err(error)
 }
 
-/// Rewrites the single member `error` points at, and says what kind of repair it was.
-/// Returns `None` when no repair applies.
-fn apply_repair(
-    json: &mut serde_json::Value,
+/// One token to replace.
+struct Edit {
+    at: usize,
+    len: usize,
+    token: String,
+    repair: Repair,
+}
+
+/// Collects, in text order, the repairs that settle `error` for the member `path` names, in
+/// every element of the arrays on the way there. The elements of one array share a type, so
+/// what is wrong with one is wrong with each that looks the same.
+fn find_repairs(
+    json: &str,
+    at: usize,
+    path: &[String],
+    pointer: &str,
     error: &DecodeError,
     options: &DecodeOptions,
-) -> Option<RepairKind> {
-    let slot = pointer_mut(json, &error.path)?;
-
-    // `20000.0` where a draft-04 schema says `integer`.
-    if options.whole_floats == WholeFloats::Coerce && error.kind == DecodeErrorKind::Type {
-        if let Some(whole) = slot
-            .as_f64()
-            .filter(|_| slot.is_f64())
-            .and_then(whole_number)
-        {
-            *slot = serde_json::Value::from(whole);
-            return Some(RepairKind::WholeFloat);
+    edits: &mut Vec<Edit>,
+) {
+    let Some((segment, rest)) = path.split_first() else {
+        if let Some((token, kind)) = repaired_token(json, error.kind, options) {
+            edits.push(Edit {
+                at,
+                len: json.len(),
+                token,
+                repair: Repair {
+                    pointer: pointer.to_owned(),
+                    kind,
+                },
+            });
+        }
+        return;
+    };
+    // The raw values borrow from `json`, so their addresses say where they are in it.
+    let offset = |raw: &RawValue| at + (raw.get().as_ptr() as usize - json.as_ptr() as usize);
+    if json.starts_with('[') {
+        let items: Vec<&RawValue> = serde_json::from_str(json).unwrap_or_default();
+        for (index, item) in items.into_iter().enumerate() {
+            let pointer = format!("{pointer}/{index}");
+            find_repairs(
+                item.get(),
+                offset(item),
+                rest,
+                &pointer,
+                error,
+                options,
+                edits,
+            );
+        }
+    } else {
+        let members: BTreeMap<String, &RawValue> = serde_json::from_str(json).unwrap_or_default();
+        if let Some(member) = members.get(segment) {
+            let pointer = format!(
+                "{pointer}/{}",
+                segment.replace('~', "~0").replace('/', "~1")
+            );
+            find_repairs(
+                member.get(),
+                offset(member),
+                rest,
+                &pointer,
+                error,
+                options,
+                edits,
+            );
         }
     }
+}
 
-    let text = slot.as_str().map(ToOwned::to_owned)?;
+/// The token to put in place of `token`, when leniency covers what is wrong with it.
+fn repaired_token(
+    token: &str,
+    error: DecodeErrorKind,
+    options: &DecodeOptions,
+) -> Option<(String, RepairKind)> {
+    // `20000.0` where a draft-04 schema says `integer`.
+    if options.whole_floats == WholeFloats::Coerce
+        && error == DecodeErrorKind::Type
+        && token.contains(['.', 'e', 'E'])
+        && !token.starts_with('"')
+    {
+        let number: Decimal = token.parse().ok()?;
+        let whole = number.trunc_to(0).filter(|whole| *whole == number)?;
+        return Some((whole.to_string(), RepairKind::WholeFloat));
+    }
+
+    let text: String = serde_json::from_str(token).ok()?;
 
     // A number that arrived as a string.
-    if options.numeric_strings == NumericStrings::Coerce && error.kind == DecodeErrorKind::Type {
-        if let Ok(number) = text.parse::<serde_json::Number>() {
-            *slot = serde_json::Value::Number(number);
-            return Some(RepairKind::NumericString);
-        }
+    if options.numeric_strings == NumericStrings::Coerce
+        && error == DecodeErrorKind::Type
+        && serde_json::from_str::<serde_json::Number>(&text).is_ok()
+    {
+        return Some((text.trim().to_owned(), RepairKind::NumericString));
     }
 
     // A timestamp without an offset, or with a space instead of `T`.
-    if options.datetime != DateTimeLeniency::Strict && error.kind == DecodeErrorKind::Property {
-        let allow_space = options.datetime == DateTimeLeniency::AllowSpace;
-        if !allow_space && text.contains(' ') {
+    if options.datetime != DateTimeLeniency::Strict && error == DecodeErrorKind::Property {
+        if options.datetime != DateTimeLeniency::AllowSpace && text.contains(' ') {
             return None;
         }
         let normalized = crate::types::normalize_datetime(&text);
         if normalized != text && crate::types::DateTime::parse(&normalized).is_ok() {
-            *slot = serde_json::Value::String(normalized);
-            return Some(if text.contains(' ') {
+            let kind = if text.contains(' ') {
                 RepairKind::DateTimeWithSpace
             } else {
                 RepairKind::DateTimeWithoutOffset
-            });
+            };
+            return Some((format!("\"{normalized}\""), kind));
         }
     }
     None
-}
-
-/// `Some(n)` when `v` is a finite whole number that fits an `i64` exactly.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::float_cmp,
-    clippy::cast_precision_loss
-)]
-fn whole_number(v: f64) -> Option<i64> {
-    (v.is_finite() && v.abs() < 9.0e15 && (v as i64) as f64 == v).then_some(v as i64)
-}
-
-/// Resolves an RFC 6901 pointer to a mutable slot.
-fn pointer_mut<'a>(
-    value: &'a mut serde_json::Value,
-    pointer: &str,
-) -> Option<&'a mut serde_json::Value> {
-    if pointer.is_empty() {
-        return Some(value);
-    }
-    let mut current = value;
-    for raw in pointer.trim_start_matches('/').split('/') {
-        let key = raw.replace("~1", "/").replace("~0", "~");
-        current = match current {
-            serde_json::Value::Object(map) => map.get_mut(&key)?,
-            serde_json::Value::Array(items) => items.get_mut(key.parse::<usize>().ok()?)?,
-            _ => return None,
-        };
-    }
-    Some(current)
 }
 
 // ---------------------------------------------------------------------------

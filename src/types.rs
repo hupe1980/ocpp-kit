@@ -26,8 +26,8 @@ impl DateTime {
     /// The Unix epoch.
     pub const UNIX_EPOCH: Self = Self(jiff::Timestamp::UNIX_EPOCH);
 
-    /// Constructs an instant from signed nanoseconds since the Unix epoch.
-    /// Returns `None` if the count is outside the supported timestamp range.
+    /// Constructs an instant from signed nanoseconds since the Unix epoch, cut to the
+    /// millisecond. Returns `None` if the count is outside the supported timestamp range.
     #[must_use]
     pub fn from_unix_nanos(nanos: i128) -> Option<Self> {
         jiff::Timestamp::from_nanosecond(nanos)
@@ -35,15 +35,21 @@ impl DateTime {
             .map(Self::from_timestamp)
     }
 
-    /// Returns the exact number of nanoseconds since the Unix epoch.
+    /// Returns the number of nanoseconds since the Unix epoch, a multiple of 1 000 000.
     /// Instants before the epoch have negative values.
     #[must_use]
     pub fn as_unix_nanos(self) -> i128 {
         self.0.as_nanosecond()
     }
 
-    pub(crate) const fn from_timestamp(timestamp: jiff::Timestamp) -> Self {
-        Self(timestamp)
+    pub(crate) fn from_timestamp(timestamp: jiff::Timestamp) -> Self {
+        let millis = timestamp.as_nanosecond().div_euclid(1_000_000);
+        Self(
+            i64::try_from(millis)
+                .ok()
+                .and_then(|millis| jiff::Timestamp::from_millisecond(millis).ok())
+                .unwrap_or(timestamp),
+        )
     }
 
     pub(crate) const fn timestamp(self) -> jiff::Timestamp {
@@ -54,7 +60,7 @@ impl DateTime {
     #[cfg(feature = "std")]
     #[must_use]
     pub fn now() -> Self {
-        Self(jiff::Timestamp::now())
+        Self::from_timestamp(jiff::Timestamp::now())
     }
 
     /// Parses an RFC 3339 timestamp. The offset is mandatory, and so is the `T` between date
@@ -63,14 +69,11 @@ impl DateTime {
     ///
     /// [`DateTimeLeniency::AllowSpace`]: crate::decode::DateTimeLeniency::AllowSpace
     pub fn parse(text: &str) -> Result<Self, DateTimeError> {
-        if !matches!(text.as_bytes().get(10), Some(b'T' | b't')) {
-            return Err(DateTimeError {
-                input: text.to_owned(),
-            });
-        }
-        jiff::Timestamp::from_str(text)
-            .map(Self)
-            .map_err(|_| DateTimeError {
+        is_rfc3339(text.as_bytes())
+            .then(|| jiff::Timestamp::from_str(text).ok())
+            .flatten()
+            .map(Self::from_timestamp)
+            .ok_or_else(|| DateTimeError {
                 input: text.to_owned(),
             })
     }
@@ -87,6 +90,33 @@ impl DateTime {
         let normalized = normalize_datetime(text);
         Self::parse(&normalized)
     }
+}
+
+/// Whether `text` has the shape of RFC 3339's `date-time`. `jiff` also reads other ISO 8601
+/// spellings: no seconds, `+01`, a comma, a time zone annotation.
+fn is_rfc3339(text: &[u8]) -> bool {
+    fn shaped(text: &[u8], shape: &[u8]) -> bool {
+        text.len() == shape.len()
+            && text.iter().zip(shape).all(|(byte, shape)| match shape {
+                b'0' => byte.is_ascii_digit(),
+                shape => byte.eq_ignore_ascii_case(shape),
+            })
+    }
+    let Some((date_time, rest)) = text.split_at_checked(19) else {
+        return false;
+    };
+    let digits = match rest.split_first() {
+        Some((b'.', fraction)) => {
+            match fraction.iter().take_while(|b| b.is_ascii_digit()).count() {
+                0 => return false,
+                digits => digits + 1,
+            }
+        }
+        _ => 0,
+    };
+    let offset = &rest[digits..];
+    shaped(date_time, b"0000-00-00T00:00:00")
+        && (shaped(offset, b"Z") || shaped(offset, b"+00:00") || shaped(offset, b"-00:00"))
 }
 
 /// Rewrites the common non-conforming timestamp spellings into strict RFC 3339.
@@ -693,10 +723,13 @@ pub struct CounterIds {
 impl CounterIds {
     /// Starts a generator with the given prefix. Read the type's documentation first: the
     /// prefix is what makes the ids unique across reboots.
+    ///
+    /// Only the first 23 characters count: a `MessageId` has 36, and the counter needs up
+    /// to 13.
     #[must_use]
-    pub fn with_prefix(prefix: impl Into<String>) -> Self {
+    pub fn with_prefix(prefix: impl AsRef<str>) -> Self {
         Self {
-            prefix: prefix.into(),
+            prefix: prefix.as_ref().chars().take(36 - 13).collect(),
             next: 0,
         }
     }
@@ -738,20 +771,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unix_nanos_round_trip_through_wire_timestamps() {
+    fn instants_have_the_millisecond_resolution_of_the_wire() {
         for (nanos, wire) in [
-            (-1, "1969-12-31T23:59:59.999999999Z"),
+            (-1, "1969-12-31T23:59:59.999Z"),
             (0, "1970-01-01T00:00:00Z"),
-            (1, "1970-01-01T00:00:00.000000001Z"),
-            (32_503_680_000_000_000_001, "3000-01-01T00:00:00.000000001Z"),
+            (1_999_999, "1970-01-01T00:00:00.001Z"),
+            (32_503_680_000_120_000_000, "3000-01-01T00:00:00.12Z"),
         ] {
             let instant = DateTime::from_unix_nanos(nanos).unwrap();
-            assert_eq!(instant.as_unix_nanos(), nanos);
+            assert_eq!(
+                instant.as_unix_nanos(),
+                nanos.div_euclid(1_000_000) * 1_000_000
+            );
             assert_eq!(instant, DateTime::parse(wire).unwrap());
             assert_eq!(serde_json::to_value(instant).unwrap(), wire);
         }
+        // What is written back equals what was read, whatever the peer's precision.
+        let fine = DateTime::parse("2026-11-07T12:00:05.123456789Z").unwrap();
+        assert_eq!(fine.to_string(), "2026-11-07T12:00:05.123Z");
+        assert_eq!(DateTime::parse(&fine.to_string()), Ok(fine));
         assert_eq!(DateTime::from_unix_nanos(i128::MIN), None);
         assert_eq!(DateTime::from_unix_nanos(i128::MAX), None);
+    }
+
+    #[test]
+    fn iso_8601_outside_rfc_3339_is_refused() {
+        for text in [
+            "2026-11-07T12:00Z",
+            "2026-11-07T12:00:05+01",
+            "2026-11-07T12:00:05+0100",
+            "2026-11-07T12:00:05,5Z",
+            "2026-11-07T12:00:05.Z",
+            "2026-11-07T12:00:05+01:00[Europe/Berlin]",
+            "20261107T120005Z",
+        ] {
+            assert!(DateTime::parse(text).is_err(), "{text}");
+        }
+        assert!(DateTime::parse("2026-11-07T12:00:05.5+01:00").is_ok());
+    }
+
+    #[test]
+    fn counter_ids_stay_distinct_under_a_long_prefix() {
+        let mut ids = CounterIds::with_prefix("a-serial-number-longer-than-a-message-id");
+        assert_ne!(ids.next_id(), ids.next_id());
     }
 
     #[test]

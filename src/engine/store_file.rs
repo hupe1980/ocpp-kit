@@ -6,13 +6,13 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::fmt;
 
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use super::queue::{MessageStore, QueuedCall, Seq, StoreError};
+use crate::journal::Journal;
+use crate::version::Version;
 
 /// One line of the journal.
 ///
@@ -37,6 +37,7 @@ enum Record {
 /// A [`QueuedCall`] in a form that survives a round trip through JSON.
 #[derive(Clone, Serialize, Deserialize)]
 struct StoredCall {
+    version: String,
     action: String,
     /// The payload as its raw JSON text, so it is byte-identical after a reboot — a
     /// re-serialized payload could differ, and a `TransactionEvent` that changes shape between
@@ -50,6 +51,7 @@ struct StoredCall {
 impl StoredCall {
     fn from_call(entry: &QueuedCall) -> Self {
         Self {
+            version: entry.version.subprotocol().to_string(),
             action: entry.action.clone(),
             payload: entry.payload.get().to_string(),
             send: entry.kind == crate::message::MessageKind::Send,
@@ -61,7 +63,11 @@ impl StoredCall {
     fn into_call(self) -> Result<QueuedCall, StoreError> {
         let payload = serde_json::value::RawValue::from_string(self.payload)
             .map_err(|error| StoreError::new(format!("stored payload is not JSON: {error}")))?;
+        let version = Version::from_subprotocol(&self.version).ok_or_else(|| {
+            StoreError::new(format!("stored for unknown version {:?}", self.version))
+        })?;
         Ok(QueuedCall {
+            version,
             action: self.action,
             payload,
             kind: if self.send {
@@ -107,20 +113,18 @@ const COMPACT_FLOOR: usize = 64;
 ///
 /// # Guarantees
 ///
-/// [`push`](MessageStore::push) returns only once the record has reached the device
-/// (`sync_data`). A crash mid-append leaves a partial final line, discarded on the next open:
-/// it described a message that was never reported as queued.
+/// * [`push`](MessageStore::push) returns `Ok` only once the record has reached the device, and
+///   an `Err` means the message is not stored — a full disk damages nothing already queued.
+/// * A power cut mid-append leaves a partial final line, discarded on the next open: it
+///   described a message that was never reported as queued. Any other line that cannot be read
+///   is damage to an acknowledged message, and [`open`](Self::open) refuses the file.
+/// * One process, one file. Opening takes the journal over: every later write by a process
+///   that had it open before fails with an error that says so. On Windows the second process
+///   cannot open it.
 ///
-/// One process, one file — checked, not assumed. A second writer produces a sequence number
-/// twice, which one forward-only counter cannot, and [`open`](Self::open) refuses the journal
-/// and names the cause. Refused rather than repaired: the interleaved records are each
-/// well-formed, so a repair would be a guess about whose queue is real.
-///
-/// No defence against a corrupt filesystem. For anything else, implement [`MessageStore`]; it
-/// is four synchronous methods.
+/// For anything else, implement [`MessageStore`]; it is five synchronous methods.
 pub struct FileStore {
-    path: PathBuf,
-    journal: File,
+    journal: Journal,
     live: BTreeMap<Seq, QueuedCall>,
     next_seq: Seq,
     /// Records written since the last compaction, live or not.
@@ -130,7 +134,7 @@ pub struct FileStore {
 impl fmt::Debug for FileStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FileStore")
-            .field("path", &self.path)
+            .field("path", &self.path())
             .field("queued", &self.live.len())
             .finish_non_exhaustive()
     }
@@ -142,30 +146,41 @@ impl FileStore {
     /// The parent directory must exist. Replaying compacts: the file that comes back holds
     /// exactly the messages that are still queued.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let path = path.as_ref().to_path_buf();
-        let (live, next_seq) = Self::replay(&path)?;
-
-        // Replaced immediately by `rewrite`; opening it here keeps the field non-optional.
-        let journal = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|error| io(&path, &error))?;
+        let journal = Journal::open(path.as_ref().to_path_buf())?;
+        let mut live = BTreeMap::new();
+        let mut next_seq = 0;
+        for record in journal.records::<Record>()? {
+            let (Record::Push { seq, .. } | Record::Ack { seq } | Record::Attempts { seq, .. }) =
+                &record;
+            next_seq = next_seq.max(seq + 1);
+            match record {
+                Record::Push { seq, entry } => {
+                    live.insert(seq, entry.into_call()?);
+                }
+                Record::Ack { seq } => {
+                    live.remove(&seq);
+                }
+                Record::Attempts { seq, attempts } => {
+                    if let Some(entry) = live.get_mut(&seq) {
+                        entry.attempts = attempts;
+                    }
+                }
+            }
+        }
         let mut store = Self {
-            path,
             journal,
             live,
             next_seq,
             written: 0,
         };
-        store.rewrite()?;
+        store.compact()?;
         Ok(store)
     }
 
     /// The journal's path.
     #[must_use]
     pub fn path(&self) -> &Path {
-        &self.path
+        self.journal.path()
     }
 
     /// Rewrites the journal so it holds only what is still queued.
@@ -173,110 +188,17 @@ impl FileStore {
     /// Called on open and whenever the dead records outnumber the live ones; exposed because a
     /// long-running station may want to schedule it rather than pay for it mid-transaction.
     pub fn compact(&mut self) -> Result<(), StoreError> {
-        self.rewrite()
-    }
-
-    /// Replays a journal into the set of messages still queued.
-    ///
-    /// A line that does not parse ends the replay rather than being skipped. A journal is
-    /// append-only, so the only way to reach one is a crash mid-write, and everything after
-    /// such a line is by definition not there — treating it as a gap to step over would be
-    /// inventing an ordering the file does not have.
-    fn replay(path: &Path) -> Result<(BTreeMap<Seq, QueuedCall>, Seq), StoreError> {
-        let mut live: BTreeMap<Seq, QueuedCall> = BTreeMap::new();
-        let mut next_seq: Seq = 0;
-        // Every sequence number this journal has ever pushed, not just the ones still live:
-        // an `Ack` removes an entry from `live`, so checking `live` alone would miss a
-        // duplicate that arrives after one.
-        let mut pushed: alloc::collections::BTreeSet<Seq> = alloc::collections::BTreeSet::new();
-
-        let file = match File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok((live, next_seq));
-            }
-            Err(error) => return Err(io(path, &error)),
-        };
-
-        for read in BufReader::new(file).lines() {
-            let Ok(text) = read else { break };
-            if text.trim().is_empty() {
-                continue;
-            }
-            let Ok(record) = serde_json::from_str::<Record>(&text) else {
-                break;
-            };
-            match record {
-                Record::Push { seq, entry } => {
-                    // A single writer allocates sequence numbers from a counter that only
-                    // ever moves forward, so it cannot produce the same one twice. Seeing it
-                    // twice means two processes have been appending to this journal — and
-                    // their interleaved records describe a queue neither of them has.
-                    //
-                    // This is refused rather than repaired: the records are individually
-                    // well-formed, so any repair would be a guess about which writer's view
-                    // of the queue is the real one, on messages a station is obliged to
-                    // deliver exactly once.
-                    if !pushed.insert(seq) {
-                        return Err(StoreError::new(format!(
-                            "{}: sequence number {seq} was queued twice, which one writer \
-                             cannot do — two processes have the same journal open. Give each \
-                             one its own file.",
-                            path.display(),
-                        )));
-                    }
-                    next_seq = next_seq.max(seq + 1);
-                    live.insert(seq, entry.into_call()?);
-                }
-                Record::Ack { seq } => {
-                    next_seq = next_seq.max(seq + 1);
-                    live.remove(&seq);
-                }
-                Record::Attempts { seq, attempts } => {
-                    next_seq = next_seq.max(seq + 1);
-                    if let Some(entry) = live.get_mut(&seq) {
-                        entry.attempts = attempts;
-                    }
-                }
-            }
-        }
-        Ok((live, next_seq))
-    }
-
-    /// Writes a fresh journal containing only the live entries, then swaps it in.
-    fn rewrite(&mut self) -> Result<(), StoreError> {
-        let temporary = self.path.with_extension("compacting");
-        let mut file = File::create(&temporary).map_err(|error| io(&temporary, &error))?;
-        for (seq, entry) in &self.live {
-            let record = Record::Push {
+        self.journal
+            .replace(self.live.iter().map(|(seq, entry)| Record::Push {
                 seq: *seq,
                 entry: StoredCall::from_call(entry),
-            };
-            write_record(&mut file, &temporary, &record)?;
-        }
-        file.sync_data().map_err(|error| io(&temporary, &error))?;
-        drop(file);
-
-        // `rename` replaces atomically, so a crash here leaves either the old journal or the
-        // new one — never a half-written mixture.
-        std::fs::rename(&temporary, &self.path).map_err(|error| io(&self.path, &error))?;
-        self.journal = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-            .map_err(|error| io(&self.path, &error))?;
+            }))?;
         self.written = self.live.len();
         Ok(())
     }
 
-    /// Appends one record and flushes it to the device.
     fn append(&mut self, record: &Record) -> Result<(), StoreError> {
-        write_record(&mut self.journal, &self.path, record)?;
-        // The whole point: a message the engine is told is queued is on the device, not in a
-        // page cache that a power cut discards.
-        self.journal
-            .sync_data()
-            .map_err(|error| io(&self.path, &error))?;
+        self.journal.append(record)?;
         self.written += 1;
         Ok(())
     }
@@ -284,7 +206,7 @@ impl FileStore {
     /// Rewrites the journal once the dead records have come to outweigh the live ones.
     fn compact_if_worthwhile(&mut self) -> Result<(), StoreError> {
         if self.written >= COMPACT_FLOOR && self.written >= self.live.len() * COMPACT_RATIO {
-            self.rewrite()?;
+            self.compact()?;
         }
         Ok(())
     }
@@ -332,25 +254,17 @@ impl MessageStore for FileStore {
     }
 }
 
-fn write_record(file: &mut File, path: &Path, record: &Record) -> Result<(), StoreError> {
-    let mut line = serde_json::to_vec(record)
-        .map_err(|error| StoreError::new(format!("could not encode a journal record: {error}")))?;
-    line.push(b'\n');
-    file.write_all(&line).map_err(|error| io(path, &error))
-}
-
-fn io(path: &Path, error: &std::io::Error) -> StoreError {
-    StoreError::new(format!("{}: {error}", path.display()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::message::MessageKind;
     use serde_json::value::RawValue;
+    use std::fs::OpenOptions;
+    use std::io::Write;
 
     fn call(seq_no: u32) -> QueuedCall {
         QueuedCall {
+            version: Version::V2_1,
             action: "TransactionEvent".into(),
             payload: RawValue::from_string(format!(r#"{{"seqNo":{seq_no}}}"#)).unwrap(),
             kind: MessageKind::Call,
@@ -396,6 +310,7 @@ mod tests {
         assert_eq!(pending[0].1.attempts, 2, "with the attempts they had made");
         assert!(pending[0].1.payload.get().contains(r#""seqNo":1"#));
         assert_eq!(pending[1].0, 2);
+        drop(store);
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -421,6 +336,7 @@ mod tests {
 
         let store = FileStore::open(&path).unwrap();
         assert_eq!(store.len().unwrap(), 2);
+        drop(store);
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -449,6 +365,7 @@ mod tests {
         drop(store);
         let store = FileStore::open(&path).unwrap();
         assert_eq!(store.len().unwrap(), 1);
+        drop(store);
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -465,51 +382,37 @@ mod tests {
 
         let store = FileStore::open(&path).unwrap();
         assert_eq!(store.pending().unwrap()[0].1.kind, MessageKind::Send);
+        drop(store);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_opener_takes_the_journal_over_and_the_first_is_told() {
+        let path = temp_dir().join("two-openers.jsonl");
+        let _ = std::fs::remove_file(&path);
+
+        let mut first = FileStore::open(&path).unwrap();
+        first.push(&call(0)).unwrap();
+        let mut second = FileStore::open(&path).unwrap();
+        second.push(&call(1)).unwrap();
+        assert!(first.push(&call(2)).is_err(), "never a silent loss");
+        drop((first, second));
+
+        assert_eq!(FileStore::open(&path).unwrap().len().unwrap(), 2);
         std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
-    fn two_writers_on_one_journal_are_refused_rather_than_merged() {
-        let path = std::env::temp_dir().join("ocpp-kit-two-writers.jsonl");
+    fn the_version_survives_a_reboot() {
+        let path = temp_dir().join("version.jsonl");
         let _ = std::fs::remove_file(&path);
-
-        // What two processes each holding their own counter would leave behind: both allocate
-        // seq 0, and both append a well-formed record for it.
-        let entry = |action: &str| {
-            format!(
-                r#"{{"op":"push","seq":0,"action":"{action}","payload":"{{}}","send":false,"attempts":0,"transactional":true}}"#
-            )
-        };
-        std::fs::write(
-            &path,
-            format!(
-                "{}\n{}\n",
-                entry("TransactionEvent"),
-                entry("StopTransaction")
-            ),
-        )
-        .unwrap();
-
-        let error = FileStore::open(&path).expect_err("a duplicate seq is not recoverable");
-        assert!(
-            error.reason.contains("queued twice"),
-            "the error has to name the cause, or an operator debugs the wrong thing: {}",
-            error.reason
-        );
-
-        // An `Ack` in between does not hide it: the check is over everything ever pushed, not
-        // over what is still live.
-        std::fs::write(
-            &path,
-            format!(
-                "{}\n{{\"op\":\"ack\",\"seq\":0}}\n{}\n",
-                entry("TransactionEvent"),
-                entry("StopTransaction")
-            ),
-        )
-        .unwrap();
-        assert!(FileStore::open(&path).is_err());
-
+        let mut entry = call(0);
+        entry.version = Version::V1_6;
+        FileStore::open(&path).unwrap().push(&entry).unwrap();
+        let store = FileStore::open(&path).unwrap();
+        assert_eq!(store.pending().unwrap(), [(0, entry)]);
+        drop(store);
         std::fs::remove_file(&path).unwrap();
     }
 }

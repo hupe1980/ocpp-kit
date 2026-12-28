@@ -158,6 +158,7 @@ pub struct NetworkProfiles {
     slots: BTreeMap<i32, NetworkProfile>,
     priority: Vec<i32>,
     attempts: u32,
+    allow_downgrade: bool,
 }
 
 impl NetworkProfiles {
@@ -178,6 +179,7 @@ impl NetworkProfiles {
             slots,
             priority,
             attempts: 3,
+            allow_downgrade: false,
         }
     }
 
@@ -213,6 +215,38 @@ impl NetworkProfiles {
     pub fn connection_attempts(mut self, attempts: u32) -> Self {
         self.attempts = attempts.max(1);
         self
+    }
+
+    /// `SecurityCtrlr.AllowSecurityProfileDowngrade`: whether a station that has connected with
+    /// profile 3 keeps its profile 2 slots. Off by default. Profile 1 is never kept.
+    #[must_use]
+    pub const fn allow_security_downgrade(mut self, allow: bool) -> Self {
+        self.allow_downgrade = allow;
+        self
+    }
+
+    /// A05.FR.06: having connected with `slot`, forgets every slot with a lower security
+    /// profile, and returns them. Otherwise whoever can block TLS on the way to the CSMS would
+    /// make the station offer its password in the clear.
+    pub(crate) fn secured_by(&mut self, slot: i32) -> Vec<i32> {
+        let Some(reached) = self.slots.get(&slot).map(|p| p.security.number()) else {
+            return Vec::new();
+        };
+        // A05.FR.08/09: even where a downgrade is allowed, only from 3 to 2.
+        let floor = if self.allow_downgrade {
+            reached.min(2)
+        } else {
+            reached
+        };
+        let removed: Vec<i32> = self
+            .slots
+            .values()
+            .filter(|profile| profile.security.number() < floor)
+            .map(|profile| profile.slot)
+            .collect();
+        self.slots.retain(|slot, _| !removed.contains(slot));
+        self.priority.retain(|slot| !removed.contains(slot));
+        removed
     }
 
     /// The slots to try, in order.
@@ -288,9 +322,16 @@ impl ProfileCycler {
         self.index
     }
 
-    /// Records a successful connection: the station stays on this profile.
-    pub(crate) fn succeeded(&mut self) {
+    /// Records a successful connection with `slot`: the station stays on this profile, wherever
+    /// it now stands in the list.
+    pub(crate) fn succeeded(&mut self, profiles: &NetworkProfiles, slot: i32) {
         self.failures = 0;
+        self.len = profiles.len();
+        self.index = profiles
+            .priority_order()
+            .iter()
+            .position(|entry| *entry == slot)
+            .unwrap_or(0);
     }
 
     /// Records a failed connection attempt, moving to the next profile once this one has had
@@ -348,11 +389,41 @@ mod tests {
         assert_eq!(configured.at(cycler.index()).slot(), 0);
 
         // A successful connection resets the count, so a flapping link does not walk the list.
-        cycler.succeeded();
+        cycler.succeeded(&configured, 0);
         assert!(!cycler.failed());
         assert!(!cycler.failed());
         assert!(cycler.failed());
         assert_eq!(configured.at(cycler.index()).slot(), 1, "the list wraps");
+    }
+
+    #[test]
+    fn a_connection_forgets_the_less_secure_slots() {
+        let of = |allow: bool, reached: i32| {
+            let mut profiles = NetworkProfiles::new(
+                [
+                    SecurityProfile::BasicAuth,
+                    SecurityProfile::TlsBasicAuth,
+                    SecurityProfile::TlsClientCertificate,
+                ]
+                .into_iter()
+                .zip(1..)
+                .map(|(security, slot)| {
+                    NetworkProfile::new(slot, "ws://x/ocpp").security_profile(security)
+                }),
+            )
+            .allow_security_downgrade(allow);
+            let removed = profiles.secured_by(reached);
+            let mut cycler = ProfileCycler::new(&profiles);
+            cycler.succeeded(&profiles, reached);
+            assert_eq!(profiles.at(cycler.index()).slot(), reached);
+            assert_eq!(profiles.configured_slots(), profiles.priority_order());
+            removed
+        };
+        assert_eq!(of(false, 1), Vec::<i32>::new());
+        assert_eq!(of(false, 2), [1]);
+        assert_eq!(of(false, 3), [1, 2]);
+        assert_eq!(of(true, 3), [1], "profile 1 is never kept (A05.FR.09)");
+        assert_eq!(of(true, 2), [1]);
     }
 
     #[test]

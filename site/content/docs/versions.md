@@ -14,13 +14,10 @@ of them. This page is the list, with where each one lives in the code.
 |---|---|---|---|---|
 | Subprotocol | `ocpp1.6` | `ocpp2.0.1` | `ocpp2.1` | `Version::subprotocol` |
 | Message types | 2, 3, 4 | 2, 3, 4 | + 5 `CALLRESULTERROR`, 6 `SEND` | `MessageTypeId::is_defined_in` |
-| Unknown message type number | ignore the message (§4.1.3) | ignore the message (§4.1; §4.4's answer removed by the edition 4 errata) | ignore the message (§4.1) | `FrameError::is_ignorable` |
+| Unknown message type number | ignore the message (§4.1.3) | ignore the message (§4.1, edition 4) | ignore the message (§4.1) | `FrameError::is_ignorable` |
 | Unreadable `MessageId` | no rule | answer with id `"-1"` | answer with id `"-1"` | `FrameError::reply_id` |
 | One outstanding `CALL` | `SHOULD NOT` | `SHALL NOT` | `SHALL NOT` | `InboundConcurrency` |
 | `SEND` exempt from that rule | – | – | yes (§4.2.4) | `Engine::pump` |
-
-Easy to miss: 2.0.1 as first published *answered* an unknown message type (§4.4); its
-edition 4 errata removed that, so all three versions now stay silent.
 
 ## Error codes
 
@@ -36,7 +33,7 @@ spelling on every version, because peers mix them up.
 
 ## Security
 
-| | 1.6 (Security Whitepaper ed. 2) | 2.x |
+| | 1.6 (Security Whitepaper ed. 4) | 2.x |
 |---|---|---|
 | Basic-auth password | `AuthorizationKey`, a **hexadecimal** string; the decoded octets are the password | `BasicAuthPassword`, sent as **UTF-8**, a `passwordString` of at least 16 characters, ceiling between 40 and 64 (A00.FR.205) |
 | Identity must not contain `:` | yes | yes (A00.FR.204) |
@@ -77,6 +74,17 @@ transaction-related messages **SHALL** wait until the queue has been emptied", s
 message waiting out its retry interval blocks every later one — while a message that is *not*
 transaction-related is explicitly allowed to overtake the queue, "so that customers are not
 kept waiting". The [engine](@/docs/engine.md) implements both halves.
+
+## Charging profiles
+
+| | 1.6 | 2.x |
+|---|---|---|
+| Same purpose and stack level, other id | replaces the installed profile (§3.13.2) | the CSMS must not send it; `DuplicateProfile` where the validity overlaps (K01.FR.06/39/52/53) |
+| `TxProfile` without a transaction id | the running transaction's | invalid (K01.FR.03) |
+| `Absolute` / `Recurring` without `startSchedule` | relative to the start of charging (§7.13) | invalid (K01.FR.40) |
+| Why a profile was rejected | not said | `statusInfo.reasonCode` |
+
+`smart_charging::ProfileStore` is created for a version and applies its column.
 
 ## Compression
 
@@ -122,6 +130,9 @@ Transfer), R (DER Control) and S (Battery Swapping).
 * The schemas leave `meterValue` and `sampledValue` unbounded where the specification's tables
   say `1..*` (§6.31, §7.33). The generator applies those bounds as cited schema patches, and
   fails once a schema states them itself.
+* A charging rate has "at most one digit fraction" (§7.13, §7.14; `multipleOf: 0.1`): `16.25` is a
+  constraint violation in 1.6 and fine in 2.x. `Profile::to_v1_6` and a 1.6 `ProfileStore` cut to it.
+* Temperature is `Celcius` or `Celsius`: the schemas list both spellings, and telemetry reads both.
 * There is no `Hertz`. §7.31: "OCPP 1.6 does not have a UnitOfMeasure for frequency, the
   UnitOfMeasure for any SampledValue with measurand: Frequency is Hertz" — implied, never sent —
   and the OCA schemas list none; a station that sends `"unit":"Hertz"` anyway is an undefined enum

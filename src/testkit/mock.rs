@@ -61,12 +61,19 @@ impl Handler for Recording {
 /// Everything else is answered `NotImplemented`, which is what a real peer would do and what
 /// a test wants to notice.
 fn default_answer(ctx: &Ctx, request: &IncomingRequest) -> Result<Box<RawValue>, CallError> {
+    canned(ctx.version(), &request.action, request.payload.get())
+}
+
+fn canned(version: Version, action: &str, payload: &str) -> Result<Box<RawValue>, CallError> {
     let now = DateTime::now().to_string();
-    let body = match request.action.as_str() {
+    let body = match action {
         "BootNotification" => {
             format!(r#"{{"currentTime":"{now}","interval":300,"status":"Accepted"}}"#)
         }
         "Heartbeat" => format!(r#"{{"currentTime":"{now}"}}"#),
+        "Authorize" if version == Version::V1_6 => {
+            r#"{"idTagInfo":{"status":"Accepted"}}"#.to_owned()
+        }
         "Authorize" => r#"{"idTokenInfo":{"status":"Accepted"}}"#.to_owned(),
         // 1.6: the CSMS assigns the transaction id; a fresh one per call.
         "StartTransaction" => {
@@ -90,16 +97,40 @@ fn default_answer(ctx: &Ctx, request: &IncomingRequest) -> Result<Box<RawValue>,
         "NotifyEVChargingNeeds"
         | "Reset"
         | "ChangeAvailability"
-        | "UnlockConnector"
         | "TriggerMessage"
-        | "SetVariables"
-        | "GetVariables"
         | "ClearCache" => r#"{"status":"Accepted"}"#.to_owned(),
-        _ => return Err(CallError::not_implemented(&request.action)),
+        "UnlockConnector" => r#"{"status":"Unlocked"}"#.to_owned(),
+        "SetVariables" => per_variable(payload, "setVariableData", "setVariableResult"),
+        "GetVariables" => per_variable(payload, "getVariableData", "getVariableResult"),
+        _ => return Err(CallError::not_implemented(action)),
     };
-    let _ = ctx;
     RawValue::from_string(body)
         .map_err(|error| CallError::internal(format!("mock answer is not JSON: {error}")))
+}
+
+/// One `Accepted` result per variable asked for, without values.
+fn per_variable(payload: &str, asked: &str, answered: &str) -> String {
+    use serde_json::{Map, Value};
+
+    let request: Value = serde_json::from_str(payload).unwrap_or_default();
+    let results = request[asked]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|data| {
+            let mut result = Map::new();
+            for field in ["attributeType", "component", "variable"] {
+                if let Some(value) = data.get(field) {
+                    result.insert(field.to_owned(), value.clone());
+                }
+            }
+            result.insert("attributeStatus".to_owned(), "Accepted".into());
+            Value::Object(result)
+        })
+        .collect();
+    let mut response = Map::new();
+    response.insert(answered.to_owned(), Value::Array(results));
+    Value::Object(response).to_string()
 }
 
 /// A CSMS on an ephemeral loopback port that answers the common actions and records what it
@@ -437,5 +468,50 @@ impl Handler for SharedHandler {
         request: IncomingRequest,
     ) -> BoxFuture<'_, Result<Box<RawValue>, CallError>> {
         self.0.on_request(ctx, request)
+    }
+}
+
+#[cfg(all(test, feature = "v1_6", feature = "v2_0_1", feature = "v2_1"))]
+mod tests {
+    use super::*;
+    use crate::decode::DecodeOptions;
+    use crate::testkit::Gen;
+
+    /// Every canned answer is one the version's schema allows, for any request.
+    #[test]
+    fn every_canned_answer_decodes_strictly() {
+        macro_rules! check {
+            ($module:ident, $version:expr) => {
+                let mut answered = 0;
+                for &action in crate::$module::Action::ALL {
+                    for seed in 0..16 {
+                        let Some(request) = Gen::new(seed).request($version, action.as_str())
+                        else {
+                            continue;
+                        };
+                        let Ok(answer) = canned($version, action.as_str(), request.get()) else {
+                            continue;
+                        };
+                        answered += 1;
+                        let decoded = crate::$module::transcode_response(
+                            action,
+                            &answer,
+                            &DecodeOptions::strict(),
+                        );
+                        assert!(
+                            decoded.is_ok(),
+                            "{} {}: {answer} is {:?}",
+                            $version,
+                            action.as_str(),
+                            decoded.err()
+                        );
+                    }
+                }
+                assert!(answered > 0);
+            };
+        }
+        check!(v1_6, Version::V1_6);
+        check!(v2_0_1, Version::V2_0_1);
+        check!(v2_1, Version::V2_1);
     }
 }

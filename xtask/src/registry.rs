@@ -242,7 +242,7 @@ pub fn block_name(version: VersionId, block: &str) -> &'static str {
             "Reservation" => "Reservation",
             "SmartCharging" => "Smart Charging",
             "RemoteTrigger" => "Remote Trigger",
-            "Security" => "Security (Whitepaper ed. 2)",
+            "Security" => "Security (Whitepaper ed. 4)",
             _ => "Unknown",
         };
     }

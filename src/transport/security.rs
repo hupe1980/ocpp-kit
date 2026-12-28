@@ -1,6 +1,6 @@
 //! Security profiles 0–3 and the credential rules that go with them.
 //!
-//! OCPP defines three profiles (2.x Part 2 §A 1.3 Table 12; 1.6 Security Whitepaper ed. 2),
+//! OCPP defines three profiles (2.x Part 2 §A 1.3 Table 12; 1.6 Security Whitepaper ed. 4),
 //! and plain OCPP-J 1.6 — without the Security Whitepaper — has a fourth, with no
 //! authentication at all:
 //!
@@ -102,7 +102,7 @@ impl fmt::Display for SecurityProfile {
 /// The two versions encode it differently and the builder enforces the right one:
 ///
 /// * **1.6** `AuthorizationKey` is a *hexadecimal* string; the octets it decodes to are the
-///   password (Security Whitepaper ed. 2).
+///   password (Security Whitepaper ed. 4).
 /// * **2.x** `BasicAuthPassword` is sent as UTF-8, never hex- or base64-encoded, and is at
 ///   least 16 characters long (A00.FR.205).
 ///
@@ -366,9 +366,10 @@ impl Credentials {
     #[must_use]
     pub fn from_authorization_header(value: &str) -> Self {
         use base64::Engine as _;
-        let Some(encoded) = value
-            .strip_prefix("Basic ")
-            .or_else(|| value.strip_prefix("basic "))
+        // RFC 9110 §11.1: the scheme is case-insensitive.
+        let Some((_, encoded)) = value
+            .split_once(' ')
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
         else {
             return Credentials::None;
         };

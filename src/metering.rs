@@ -239,7 +239,10 @@ impl SignedMeterValue {
     /// [`PublicKeyError`] when the field is not Base64, or is an `oca:` envelope this cannot
     /// read. See [`PublicKey`] for what the two shapes are and why there are two.
     pub fn public_key(&self) -> Option<Result<PublicKey, PublicKeyError>> {
-        self.public_key.as_deref().map(decode_public_key)
+        self.public_key
+            .as_deref()
+            .filter(|key| !key.is_empty())
+            .map(decode_public_key)
     }
 
     /// Just the key bytes — [`public_key`](Self::public_key) without the provenance.
@@ -786,6 +789,17 @@ mod tests {
 
         // Both decode to the same key, which is the whole point of reading both.
         assert_eq!(bare.bytes[..13], enveloped.bytes[..]);
+    }
+
+    /// 2.0.1 makes the field mandatory, so a station without a key to send leaves it empty.
+    #[test]
+    fn an_empty_public_key_is_no_key() {
+        assert_eq!(
+            SignedMeterValue::new("AA==")
+                .with_public_key("")
+                .public_key(),
+            None
+        );
     }
 
     #[test]

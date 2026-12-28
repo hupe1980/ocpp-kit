@@ -293,6 +293,11 @@ impl Validate for ChargingSchedule {
             path.pop();
         }
         path.pop();
+        path.push_key("minChargingRate");
+        if let Some(value) = &self.min_charging_rate {
+            validate::multiple_of(*value, crate::types::Decimal::new(1, 1), path, out);
+        }
+        path.pop();
     }
 }
 
@@ -330,7 +335,11 @@ impl ChargingSchedulePeriod {
 }
 
 impl Validate for ChargingSchedulePeriod {
-    fn validate_at(&self, _path: &mut ValidationPath, _out: &mut Violations) {}
+    fn validate_at(&self, path: &mut ValidationPath, out: &mut Violations) {
+        path.push_key("limit");
+        validate::multiple_of(self.limit, crate::types::Decimal::new(1, 1), path, out);
+        path.pop();
+    }
 }
 
 /// The OCPP 1.6 `Firmware` data type.

@@ -17,11 +17,14 @@ use crate::version::{Subprotocol, Version};
 
 use super::TransportError;
 use super::connection::{
-    Driver, EndGuard, Ended, Event, Handle, Handler, Keepalive, SessionState, Shared,
+    DisconnectReason, Driver, EndGuard, Ended, Event, Handle, Handler, Keepalive, SessionState,
+    Shared,
 };
 use super::network_profile::{NetworkProfile, NetworkProfiles, ProfileCycler};
 use super::security::{BasicAuthPassword, SecurityProfile, basic_auth_header};
 use super::stream::MaybeTls;
+#[cfg(feature = "rustls")]
+use super::tls::{Attempt, Settled};
 use super::ws::handshake::{ClientRequest, client_handshake, percent_encode};
 use super::ws::{Config as WsConfig, Role as WsRole, WebSocket, WsCodec};
 
@@ -36,6 +39,7 @@ pub struct StationBuilder<S: MessageStore = MemStore> {
     tls: Option<super::tls::ClientTls>,
     keepalive: Keepalive,
     backoff: Backoff,
+    connect_timeout: Duration,
     reconnect: bool,
     decode: DecodeOptions,
     engine: Option<EngineConfig>,
@@ -60,6 +64,7 @@ impl Default for StationBuilder<MemStore> {
             tls: None,
             keepalive: Keepalive::default(),
             backoff: Backoff::default(),
+            connect_timeout: Duration::from_secs(30),
             reconnect: true,
             decode: DecodeOptions::strict(),
             engine: None,
@@ -159,6 +164,17 @@ impl<S: MessageStore + Send + 'static> StationBuilder<S> {
         self
     }
 
+    /// How long one attempt to connect may take: TCP, TLS and the WebSocket handshake
+    /// together. 30 s by default.
+    ///
+    /// An attempt that runs out counts as failed, so the station backs off and moves on to its
+    /// next network configuration slot like after any other failure.
+    #[must_use]
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
     /// Whether to reconnect at all. On by default.
     #[must_use]
     pub fn reconnect(mut self, reconnect: bool) -> Self {
@@ -231,6 +247,7 @@ impl<S: MessageStore + Send + 'static> StationBuilder<S> {
             tls: self.tls,
             keepalive: self.keepalive,
             backoff: self.backoff,
+            connect_timeout: self.connect_timeout,
             reconnect: self.reconnect,
             decode: self.decode,
             engine: self.engine,
@@ -325,6 +342,7 @@ impl<S: MessageStore + Send + 'static> StationBuilder<S> {
             },
             keepalive: self.keepalive,
             backoff: self.backoff,
+            connect_timeout: self.connect_timeout,
             reconnect: self.reconnect,
             decode: self.decode,
             engine_config,
@@ -355,6 +373,7 @@ pub struct Station<S: MessageStore = MemStore> {
     connector: Connector,
     keepalive: Keepalive,
     backoff: Backoff,
+    connect_timeout: Duration,
     reconnect: bool,
     decode: DecodeOptions,
     engine_config: EngineConfig,
@@ -408,6 +427,7 @@ impl<S: MessageStore + Send + 'static> Station<S> {
         Ok(handle)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn into_parts(
         self,
     ) -> Result<(Handle, impl std::future::Future<Output = Ended>), TransportError> {
@@ -426,6 +446,7 @@ impl<S: MessageStore + Send + 'static> Station<S> {
             remote: None,
             decode: self.decode.clone(),
             commands: commands_tx,
+            calls: std::sync::atomic::AtomicU64::new(0),
             events: events_tx,
             state: state_rx,
             ended: watch::channel(None).0,
@@ -435,9 +456,10 @@ impl<S: MessageStore + Send + 'static> Station<S> {
         let engine = Engine::with_store(self.engine_config, self.store)?;
         let mut driver = Driver::new(engine, shared.clone(), self.handler, state_tx);
         driver.store_poll = self.store_poll;
-        let connector = self.connector;
+        let mut connector = self.connector;
         let keepalive = self.keepalive;
         let backoff = self.backoff;
+        let connect_timeout = self.connect_timeout;
         // The configured default, restored whenever the active profile does not override it
         // (Part 4 §4.1.1: `NetworkConnectionProfile.messageTimeout`) — otherwise one slot's
         // timeout would leak into every slot the station later fails over to.
@@ -452,6 +474,8 @@ impl<S: MessageStore + Send + 'static> Station<S> {
             let mut announced = None;
             // The slot the last session ran on: B10.FR.10 re-boots after a switch.
             let mut last_connected: Option<i32> = None;
+            #[cfg(feature = "rustls")]
+            let mut fallback = Fallback::new(&connector.profiles);
 
             loop {
                 let (profile, _) = connector.profile_at(cycler.index());
@@ -469,10 +493,50 @@ impl<S: MessageStore + Send + 'static> Station<S> {
                 // default while this profile is active.
                 let message_timeout = profile.message_timeout;
 
-                match connector.connect(cycler.index()).await {
+                #[cfg(feature = "rustls")]
+                let tls = profile.tls.clone();
+                #[cfg(feature = "rustls")]
+                let identity = tls.as_ref().map(|tls| tls.attempt(fallback.previous));
+
+                let connecting = tokio::time::timeout(
+                    connect_timeout,
+                    connector.connect(
+                        cycler.index(),
+                        #[cfg(feature = "rustls")]
+                        identity.as_ref(),
+                    ),
+                );
+                let connected = match driver.offline(&mut commands_rx, connecting).await {
+                    Ok(connected) => connected.unwrap_or(Err(TransportError::Timeout {
+                        waiting_for: "the CSMS to accept the connection",
+                    })),
+                    Err(closed) => return stop(&mut driver, Ended::Disconnected(closed)),
+                };
+                match connected {
                     Ok((socket, version)) => {
+                        // A02.FR.10: connected with one identity, so the other goes.
+                        #[cfg(feature = "rustls")]
+                        {
+                            fallback.reset();
+                            let settled = tls
+                                .as_ref()
+                                .zip(identity.as_ref())
+                                .and_then(|(tls, identity)| tls.settle(identity));
+                            if let Some(settled) = settled {
+                                let _ = shared.events.send(match settled {
+                                    Settled::Renewed => Event::CertificateRenewed,
+                                    Settled::Discarded => Event::RenewalDiscarded,
+                                });
+                            }
+                        }
                         attempt = 0;
-                        cycler.succeeded();
+                        let removed = connector.profiles.secured_by(slot);
+                        cycler.succeeded(&connector.profiles, slot);
+                        if !removed.is_empty() {
+                            let _ = shared.events.send(Event::NetworkProfilesRemoved {
+                                configuration_slots: removed,
+                            });
+                        }
                         // B10.FR.10: connected after switching NetworkConnectionProfile, so
                         // register again even without a reboot.
                         if last_connected.is_some_and(|previous| previous != slot) {
@@ -488,14 +552,25 @@ impl<S: MessageStore + Send + 'static> Station<S> {
                         // Part 4 §5.4 says to reconnect when the connection is lost and does
                         // not carve out the ways in which it can be lost — so only a drain
                         // the application asked for stops the loop.
+                        #[cfg(feature = "rustls")]
+                        let renewal = async {
+                            match &tls {
+                                Some(tls) => tls.renewal().await,
+                                None => std::future::pending().await,
+                            }
+                        };
+                        #[cfg(not(feature = "rustls"))]
+                        let renewal = std::future::pending();
                         let ended = driver
-                            .run(socket, &mut commands_rx, version, keepalive)
+                            .run(socket, &mut commands_rx, version, keepalive, renewal)
                             .await;
+                        // A02.FR.08: a switch of identity, not a lost connection — nothing to
+                        // back off from, and wanted even with reconnect off.
+                        if ended == DisconnectReason::CertificateRenewal {
+                            continue;
+                        }
                         if ended.is_requested() || !reconnect {
-                            driver.abandon(&CallFailure::Disconnected);
-                            let ended = Ended::Disconnected(ended);
-                            shared.end(ended.clone());
-                            return ended;
+                            return stop(&mut driver, Ended::Disconnected(ended));
                         }
                         #[cfg(feature = "tracing")]
                         tracing::info!(reason = %ended, slot, "the session ended; reconnecting");
@@ -508,26 +583,74 @@ impl<S: MessageStore + Send + 'static> Station<S> {
                             error: error.clone(),
                         });
                         if !reconnect {
-                            driver.abandon(&CallFailure::Disconnected);
-                            let ended = Ended::ConnectFailed(error);
-                            shared.end(ended.clone());
-                            return ended;
+                            return stop(&mut driver, Ended::ConnectFailed(error));
                         }
                         #[cfg(feature = "tracing")]
                         tracing::warn!(%error, attempt, slot, "connection to the CSMS failed");
                         // `NetworkProfileConnectionAttempts`: after this profile's share of
                         // failures, move to the next slot in NetworkConfigurationPriority.
                         cycler.failed();
+                        #[cfg(feature = "rustls")]
+                        fallback.failed(identity.is_some_and(|identity| identity.is_renewal()));
                     }
                 }
 
                 let delay = backoff.delay(attempt, jitter());
                 let _ = shared.events.send(Event::Reconnecting { attempt, delay });
                 attempt = attempt.saturating_add(1);
-                tokio::time::sleep(delay).await;
+                let waited = driver.offline(&mut commands_rx, tokio::time::sleep(delay));
+                if let Err(closed) = waited.await {
+                    return stop(&mut driver, Ended::Disconnected(closed));
+                }
             }
         };
         Ok((handle, task))
+    }
+}
+
+/// Ends the station: every caller still waiting is told, and so is every handle.
+fn stop<S: MessageStore>(driver: &mut Driver<S>, ended: Ended) -> Ended {
+    driver.abandon(&CallFailure::Disconnected);
+    driver.shared.end(ended.clone());
+    ended
+}
+
+/// Which identity to try while a certificate renewal is unsettled (A02.FR.28): the new one for
+/// a full pass over `NetworkConfigurationPriority`, then the previous one, and so on.
+#[cfg(feature = "rustls")]
+struct Fallback {
+    previous: bool,
+    failures: u32,
+    pass: u32,
+}
+
+#[cfg(feature = "rustls")]
+impl Fallback {
+    fn new(profiles: &NetworkProfiles) -> Self {
+        let entries = u32::try_from(profiles.len()).unwrap_or(u32::MAX);
+        Self {
+            previous: false,
+            failures: 0,
+            pass: entries.saturating_mul(profiles.attempts_per_profile()),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.previous = false;
+        self.failures = 0;
+    }
+
+    /// Counts a failed attempt; only those made while a renewal is unsettled matter.
+    fn failed(&mut self, renewing: bool) {
+        if !renewing {
+            self.reset();
+            return;
+        }
+        self.failures += 1;
+        if self.failures >= self.pass {
+            self.failures = 0;
+            self.previous = !self.previous;
+        }
     }
 }
 
@@ -546,6 +669,7 @@ impl Connector {
     async fn connect(
         &self,
         index: usize,
+        #[cfg(feature = "rustls")] identity: Option<&Attempt>,
     ) -> Result<(WebSocket<MaybeTls>, Version), TransportError> {
         let (profile, endpoint) = self.profile_at(index);
         let versions = profile.versions.as_ref().unwrap_or(&self.versions);
@@ -556,7 +680,7 @@ impl Connector {
         let mut stream = if endpoint.secure {
             #[cfg(feature = "rustls")]
             {
-                let tls = profile.tls.as_ref().expect("checked by the builder");
+                let tls = identity.expect("checked by the builder");
                 let name = super::tls::ClientTls::server_name(&endpoint.host)
                     .map_err(|error| TransportError::Configuration(error.to_string()))?;
                 MaybeTls::ClientTls(Box::new(tls.connector().connect(name, tcp).await?))
@@ -610,8 +734,8 @@ impl Connector {
                 Ok(Some(params)) => codec = codec.with_deflate(params),
                 Ok(None) => {}
                 Err(error) => {
-                    return Err(TransportError::Configuration(format!(
-                        "permessage-deflate negotiation failed: {error}"
+                    return Err(TransportError::Handshake(format!(
+                        "permessage-deflate: {error}"
                     )));
                 }
             }
@@ -723,8 +847,13 @@ impl Endpoint {
         };
         let host = uri
             .host()
-            .ok_or_else(|| TransportError::Url(base.to_owned()))?
-            .to_owned();
+            .ok_or_else(|| TransportError::Url(base.to_owned()))?;
+        if uri.query().is_some() {
+            return Err(TransportError::Configuration(format!(
+                "configuration slot {slot}: the URL has a query string, which the identity \
+                 cannot be appended to (Part 4 §3.1.1)"
+            )));
+        }
         let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
         // Part 4 §3.1: the identity is the last path segment.
         let path = format!(
@@ -735,12 +864,12 @@ impl Endpoint {
         let authority = if uri.port().is_some() {
             format!("{host}:{port}")
         } else {
-            host.clone()
+            host.to_owned()
         };
         let url = format!("{}://{authority}{path}", if secure { "wss" } else { "ws" });
         Ok(Self {
             slot,
-            host,
+            host: super::stream::bare_host(host).to_owned(),
             port,
             secure,
             authority,

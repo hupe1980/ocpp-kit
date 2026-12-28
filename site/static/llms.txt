@@ -12,13 +12,16 @@ Install: `cargo add ocpp-kit --features tokio,rustls`
 - [Sans-I/O engine](https://hupe1980.github.io/ocpp-kit/docs/engine/): timeouts, retries, offline queue, boot state machine
 - [Tokio transport](https://hupe1980.github.io/ocpp-kit/docs/transport/): Station, Csms, LocalController
 - [WebSocket and compression](https://hupe1980.github.io/ocpp-kit/docs/websocket/): RFC 6455 and permessage-deflate
-- [Security](https://hupe1980.github.io/ocpp-kit/docs/security/): security profiles 0-3, Basic auth, TLS, signed messages
+- [Security](https://hupe1980.github.io/ocpp-kit/docs/security/): security profiles 0-3, Basic auth, TLS, P-384 certificates (OCA-SecAdv-2026-001), certificate renewal over OCPP, signed messages
 - [Version differences](https://hupe1980.github.io/ocpp-kit/docs/versions/): where 1.6J, 2.0.1 and 2.1 disagree
-- [Domain building blocks](https://hupe1980.github.io/ocpp-kit/docs/domain/): device model, transactions, smart charging
-- [Signed meter values](https://hupe1980.github.io/ocpp-kit/docs/metering/)
+- [Domain building blocks](https://hupe1980.github.io/ocpp-kit/docs/domain/): device model, transactions, local authorization, smart charging, V2X, DER control, CSMS ledger
+- [Signed meter values](https://hupe1980.github.io/ocpp-kit/docs/metering/): OCMF and EDL records and their public keys in every version
+- [Standard catalogues](https://hupe1980.github.io/ocpp-kit/docs/catalogues/): security events, components, variables, reason codes
 - [Talking to real hardware](https://hupe1980.github.io/ocpp-kit/docs/interop/): lenient decoding and quirks
-- [Testing and conformance](https://hupe1980.github.io/ocpp-kit/docs/testing/)
-- [The ocpp CLI](https://hupe1980.github.io/ocpp-kit/docs/cli/)
+- [Testing and conformance](https://hupe1980.github.io/ocpp-kit/docs/testing/): mock peers, simulated EV and wallbox, seeded valid and hostile messages, fuzzing
+- [The ocpp CLI](https://hupe1980.github.io/ocpp-kit/docs/cli/): validate, generate, replay captures, mock CSMS and station
+- [Code generation](https://hupe1980.github.io/ocpp-kit/docs/codegen/): from the OCA JSON schemas to Rust types
+- [Design decisions](https://hupe1980.github.io/ocpp-kit/docs/design/): trade-offs and scope
 
 ## Reference
 

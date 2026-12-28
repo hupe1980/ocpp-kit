@@ -10,6 +10,7 @@ use core::time::Duration;
 use serde_json::value::RawValue;
 
 use crate::message::MessageKind;
+use crate::version::Version;
 
 /// Monotonic sequence number of a stored message.
 pub type Seq = u64;
@@ -17,6 +18,8 @@ pub type Seq = u64;
 /// One queued outgoing message.
 #[derive(Clone, Debug)]
 pub struct QueuedCall {
+    /// The OCPP version the payload was built for. Sent only while that version is spoken.
+    pub version: Version,
     /// Action name.
     pub action: String,
     /// Serialized payload object.
@@ -31,7 +34,8 @@ pub struct QueuedCall {
 
 impl PartialEq for QueuedCall {
     fn eq(&self, other: &Self) -> bool {
-        self.action == other.action
+        self.version == other.version
+            && self.action == other.action
             && self.payload.get() == other.payload.get()
             && self.kind == other.kind
             && self.attempts == other.attempts
@@ -235,6 +239,7 @@ mod tests {
     fn bounded_store_refuses_to_grow_without_limit() {
         let mut store = MemStore::bounded(1);
         let entry = QueuedCall {
+            version: Version::V2_1,
             action: "TransactionEvent".into(),
             payload: RawValue::from_string("{}".into()).unwrap(),
             kind: MessageKind::Call,

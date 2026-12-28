@@ -459,7 +459,7 @@ async fn a_whole_session_runs_over_a_compressed_connection() {
     assert_eq!(response.data, Some(serde_json::Value::String(big)));
 
     let identity = ocpp_kit::types::Identity::new("CS-COMPRESSED-SESSION").unwrap();
-    assert!(csms.session(&identity).await.is_some());
+    assert!(csms.session(&identity).is_some());
     station.shutdown(Duration::from_secs(2)).await;
 }
 

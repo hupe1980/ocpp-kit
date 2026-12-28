@@ -338,15 +338,23 @@ fn validate_inner(expr: &str, by_ref: bool, t: &Typed, depth: usize) -> String {
             }
         }
         Ty::Decimal => {
-            if c.minimum.is_none() && c.maximum.is_none() {
-                String::new()
-            } else {
-                format!(
-                    "{ind}validate::range({deref}{expr}, {}, {}, path, out);\n",
+            let mut s = String::new();
+            if c.minimum.is_some() || c.maximum.is_some() {
+                let _ = writeln!(
+                    s,
+                    "{ind}validate::range({deref}{expr}, {}, {}, path, out);",
                     optd(c.minimum),
                     optd(c.maximum)
-                )
+                );
             }
+            if let Some(step) = c.multiple_of {
+                let (mantissa, scale) = crate::model::decimal_literal(step);
+                let _ = writeln!(
+                    s,
+                    "{ind}validate::multiple_of({deref}{expr}, crate::types::Decimal::new({mantissa}, {scale}), path, out);",
+                );
+            }
+            s
         }
         Ty::Bool | Ty::DateTime | Ty::AnyJson => String::new(),
         Ty::Named(_) => format!("{ind}Validate::validate_at({amp}{expr}, path, out);\n"),
@@ -862,7 +870,17 @@ fn generate_expr(t: &Typed) -> String {
     match &t.ty {
         Ty::Bool => "g.bool()".into(),
         Ty::Int => format!("g.int({}, {})", opti(c.minimum), opti(c.maximum)),
-        Ty::Decimal => format!("g.decimal({}, {})", optd(c.minimum), optd(c.maximum)),
+        Ty::Decimal => match c.multiple_of {
+            Some(step) => {
+                assert!(
+                    c.minimum.is_none() && c.maximum.is_none(),
+                    "a step within bounds is not generated yet"
+                );
+                let (mantissa, scale) = crate::model::decimal_literal(step);
+                format!("g.multiple_of(crate::types::Decimal::new({mantissa}, {scale}))")
+            }
+            None => format!("g.decimal({}, {})", optd(c.minimum), optd(c.maximum)),
+        },
         Ty::Str => format!("g.string({}, {})", opt(c.min_length), opt(c.max_length)),
         Ty::DateTime => "g.datetime()".into(),
         Ty::AnyJson => "g.json()".into(),

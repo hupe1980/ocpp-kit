@@ -7,9 +7,8 @@ weight = 140
 `src/v1_6`, `src/v2_0_1` and `src/v2_1` are generated from the vendored OCA JSON schemas by
 `cargo xtask codegen`, and the output is **committed**.
 
-That is a deliberate trade. It means building `ocpp-kit` needs neither the schemas nor a
-`build.rs` nor a network connection, `docs.rs` renders the real types, and a schema change
-arrives as a readable diff instead of an invisible behaviour change.
+Building `ocpp-kit` therefore needs no schemas, no `build.rs` and no network connection, `docs.rs`
+renders the real types, and a schema change arrives as a readable diff.
 
 ```console
 $ cargo xtask codegen
@@ -34,8 +33,8 @@ Per version, five files:
 | `mod.rs` | the module itself, and its re-exports |
 
 Each struct gets a constructor taking its required fields, `with_…` setters for the optional
-ones, a `Validate` impl generated from the schema's constraints, and the schema's own
-description as its rustdoc.
+ones, a `Validate` impl generated from the schema's constraints (lengths, bounds, item counts,
+`multipleOf`), and the schema's own description as its rustdoc.
 
 ## What the generator knows that the schemas do not
 
@@ -57,7 +56,6 @@ failure, not a silent omission.
 The module and feature name for a version is the protocol's own version string with dots
 replaced by underscores: `1.6` → `v1_6`, `2.0.1` → `v2_0_1`, `2.1` → `v2_1`. `schemas/` and
 `src/` use the same spelling, so a version has one name everywhere in the repository.
-
 
 * `FooEnumType` → `Foo`; `FooType` → `Foo`.
 * …unless the short name is already taken by an object or by an action, in which case the enum
@@ -82,8 +80,8 @@ The vendored schemas are the OCA files byte for byte — `schemas/SHA256SUMS` li
 `cargo xtask schemas-check` fails CI on any difference. Where the specification text is
 stricter than a schema, the correction is a named, cited **schema patch** applied in memory by
 the generator, never an edit to the vendored file. Each patch also asserts its defect is still
-there: if a future OCA package fixes the schema, codegen fails and the patch is deleted.
-Today there are three, all OCPP 1.6 cardinalities the schemas leave open — `meterValue` and
+there: if a future OCA package fixes the schema, codegen fails.
+There are three, all OCPP 1.6 cardinalities the schemas leave open — `meterValue` and
 `sampledValue` are `1..*` in the specification's tables (§6.31, §7.33).
 
 The generator also reads each file's `$schema`. An `integer` from a draft-06 file — every 2.x
@@ -101,7 +99,7 @@ Unlike the schemas, the appendix is a PDF this repository does **not** redistrib
 generator runs on a developer's machine and its output is committed:
 
 ```console
-$ pdftotext -layout OCPP-2.1_part2_appendices_v20.pdf appendices.txt
+$ pdftotext -layout OCPP-2.1_edition2_part2_appendices_v21.pdf appendices.txt
 $ OCPP_APPENDIX=appendices.txt cargo xtask appendix
 ```
 

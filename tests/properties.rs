@@ -415,7 +415,7 @@ fn a_composite_schedule_agrees_with_the_stacking_rules_evaluated_directly() {
 
     for seed in 0..CASES {
         let mut rng = Rng::new(seed.wrapping_mul(0x165_667B1) + 1);
-        let mut store = ProfileStore::new();
+        let mut store = ProfileStore::new(Version::V2_1);
 
         // Profiles across the three purposes that behave differently: two that stack and
         // minimise, and one that is added on top.
@@ -503,8 +503,8 @@ fn a_composite_schedule_agrees_with_the_stacking_rules_evaluated_directly() {
             };
             let expected = match (base, leading(Purpose::LocalGeneration)) {
                 (Some(base), Some(generation)) => Some(base + generation),
-                (Some(only), None) | (None, Some(only)) => Some(only),
-                (None, None) => None,
+                // Generation is added to a constraint; alone it is not one.
+                (base, _) => base,
             };
 
             let actual = composite
@@ -514,18 +514,9 @@ fn a_composite_schedule_agrees_with_the_stacking_rules_evaluated_directly() {
                 .find(|period| period.start_period <= offset)
                 .and_then(|period| period.limit);
 
-            match (expected, actual) {
-                // Exact: the calculation only ever selects, minimises and adds, and all
-                // three are exact on decimals. A tolerance here would hide a real defect.
-                (Some(expected), Some(actual)) => assert_eq!(
-                    expected, actual,
-                    "seed {seed} at +{offset}s: expected {expected}, got {actual}"
-                ),
-                (None, _) => {}
-                (Some(expected), None) => {
-                    panic!("seed {seed} at +{offset}s: expected {expected}, got nothing")
-                }
-            }
+            // Exact: the calculation only ever selects, minimises and adds, and all three are
+            // exact on decimals. A tolerance here would hide a real defect.
+            assert_eq!(expected, actual, "seed {seed} at +{offset}s");
         }
 
         // Merged: no two consecutive steps carry the same limit.

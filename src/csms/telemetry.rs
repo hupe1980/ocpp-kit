@@ -331,7 +331,8 @@ fn parse_unit(unit: &str) -> Option<(Unit, i32)> {
         (Unit::Hz, 0)
     } else if same("Percent") || same("%") {
         (Unit::Percent, 0)
-    } else if same("Celsius") {
+    } else if same("Celsius") || same("Celcius") {
+        // 1.6's schema has both spellings.
         (Unit::Celsius, 0)
     } else if same("Fahrenheit") {
         (Unit::Fahrenheit, 0)
@@ -593,6 +594,10 @@ mod tests {
         assert_eq!(
             ok("230", None, None, "Voltage"),
             (Decimal::from(230), Unit::V)
+        );
+        assert_eq!(
+            ok("21", Some("Celcius"), None, "Temperature"),
+            (Decimal::from(21), Unit::Celsius)
         );
         assert_eq!(
             ok("1.5", Some("KWH"), None, "Energy.Active.Import.Register"),

@@ -35,6 +35,7 @@ pub struct Constraints {
     pub min_length: Option<u32>,
     pub minimum: Option<f64>,
     pub maximum: Option<f64>,
+    pub multiple_of: Option<f64>,
     pub min_items: Option<u32>,
     pub max_items: Option<u32>,
     /// `integer` only: the schema's draft counts a number with a zero fractional part

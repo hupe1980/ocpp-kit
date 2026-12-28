@@ -9,6 +9,8 @@
 //! every CSMS needs and drops the rest, which is why every conversion hands back the typed
 //! original alongside it. Reach for the original whenever the detail matters.
 
+#[cfg(any(feature = "v1_6", feature = "v2_0_1", feature = "v2_1"))]
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -40,7 +42,7 @@ pub enum DomainEvent {
     Heartbeat,
     /// A connector changed state.
     StatusChanged {
-        /// The EVSE. 1.6 has no EVSEs, so the connector number is reported there.
+        /// The EVSE. `None` in 1.6, which has only connectors.
         evse_id: Option<i32>,
         /// The connector.
         connector_id: Option<i32>,
@@ -72,6 +74,8 @@ pub enum DomainEvent {
         seq_no: Option<i32>,
         /// The authorizing token.
         id_token: Option<String>,
+        /// Whether the station was offline when it happened; 1.6 does not say, so `false`.
+        offline: bool,
         /// The energy register at the start.
         meter_start: Option<EnergyReading>,
         /// Every signed meter value the event carried, in the order they arrived.
@@ -106,6 +110,10 @@ pub enum DomainEvent {
         charging_state: Option<String>,
         /// The event's position in the transaction; 1.6 has none.
         seq_no: Option<i32>,
+        /// The token that authorized the transaction, on the event that reports it: a
+        /// transaction that starts when the cable is plugged in is authorized later. `None` for
+        /// the token that stopped charging, which may be another one of the same group.
+        id_token: Option<String>,
         /// The energy register.
         meter: Option<EnergyReading>,
         /// Every signed meter value the event carried, in the order they arrived.
@@ -134,6 +142,8 @@ pub enum DomainEvent {
         seq_no: Option<i32>,
         /// Why it stopped.
         stopped_reason: Option<String>,
+        /// Whether the station was offline when it happened; 1.6 does not say, so `false`.
+        offline: bool,
         /// The energy register at the end.
         meter_stop: Option<EnergyReading>,
         /// Every signed meter value the event carried, in the order they arrived.
@@ -296,6 +306,10 @@ pub enum WarningKind {
     /// An energy register, or its `multiplier`, puts the value outside what a
     /// [`Decimal`] can hold. A meter reading needs 19 digits only if something is wrong.
     UnrepresentableReading,
+    /// Energy registers arrived and none is the connector's total: they are of another
+    /// location, of the neutral, or of a pair of phases. No register is reported rather than a
+    /// part of one.
+    UnattributableReading,
     /// A sampled value that is not an energy register arrived in a unit the kit does not know.
     /// It is still carried, in that unit and unconverted — never assumed to be W or A.
     UnknownUnit,
@@ -310,6 +324,7 @@ impl WarningKind {
             WarningKind::UnreadableReading => "unreadable reading",
             WarningKind::UnknownEnergyUnit => "unknown energy unit",
             WarningKind::UnrepresentableReading => "unrepresentable reading",
+            WarningKind::UnattributableReading => "unattributable reading",
             WarningKind::UnknownUnit => "unknown unit",
         }
     }
@@ -323,9 +338,8 @@ impl core::fmt::Display for WarningKind {
 
 /// One energy-register reading, as a station reported it.
 ///
-/// The register is an exact [`Decimal`] at the resolution the meter wrote, because that is
-/// what a reading *is*: `2935.600` kWh claims three decimals, and a value that has been
-/// through an `f64` can no longer make that claim. See [`Decimal`].
+/// The register is an exact [`Decimal`] at the resolution the meter wrote: `2935.600` kWh claims
+/// three decimals.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct EnergyReading {
@@ -370,6 +384,8 @@ pub struct SignedReading {
 /// One sampled value, reduced to the parts the energy extraction looks at.
 #[cfg(any(feature = "v1_6", feature = "v2_0_1", feature = "v2_1"))]
 struct Sample<'a> {
+    /// The index of the meter value — the group of samples taken at one instant — it is in.
+    entry: usize,
     measurand: Option<&'a str>,
     unit: Option<&'a str>,
     multiplier: Option<i32>,
@@ -500,7 +516,7 @@ fn measurements_from_samples<'a>(
 
 /// Extracts the energy register, in Wh, from a set of sampled values.
 ///
-/// Three things routinely go wrong here and all three are handled:
+/// Four things routinely go wrong here and all four are handled:
 ///
 /// * **The unit.** Both versions allow `kWh`, and 2.x adds a `multiplier` exponent on top.
 ///   Missing either is a factor-1000 bug in someone's invoice. Both are applied as decimal
@@ -509,6 +525,10 @@ fn measurements_from_samples<'a>(
 /// * **Which sample.** An event may carry several readings — a `Transaction.Begin` and a
 ///   `Sample.Periodic`, say. `context` decides when it is stated, and `prefer` decides
 ///   otherwise; taking whichever came first is only right for the start of a transaction.
+/// * **Which part of the register.** Only the outlet's register is the transaction's; the inlet
+///   counts the station's own losses too. The reading without a phase is the total. A station
+///   that reports the lines only has its total summed from the lines of one instant and context
+///   — all of them or none, because a sum that misses one bills too little.
 /// * **An unparseable value.** 1.6 spells the reading as a *string*, so it can be anything.
 ///   Such a sample is skipped — never turned into a `NaN` that poisons every sum it reaches —
 ///   and raises a [`WarningKind::UnreadableReading`].
@@ -519,57 +539,134 @@ fn energy_from_samples<'a>(
     preferred_context: Option<&str>,
     warnings: &mut Vec<Warning>,
 ) -> Option<EnergyReading> {
-    let mut best: Option<EnergyReading> = None;
-    let mut best_in_context: Option<EnergyReading> = None;
+    // In arrival order, with an index so a message of many contexts stays linear.
+    let mut groups: Vec<EnergyGroup> = Vec::new();
+    let mut index: BTreeMap<(usize, &str), usize> = BTreeMap::new();
+    let mut unattributable: Option<String> = None;
 
     for sample in samples {
         if sample.measurand.unwrap_or(ENERGY_REGISTER) != ENERGY_REGISTER {
             continue;
         }
-        let Some(value) = sample.value else {
-            if let Some(text) = sample.unreadable_value {
-                warnings.push(Warning::new(WarningKind::UnreadableReading, text));
+        let line = match sample.phase {
+            None => None,
+            Some("L1" | "L1-N") => Some(0),
+            Some("L2" | "L2-N") => Some(1),
+            Some("L3" | "L3-N") => Some(2),
+            Some(phase) => {
+                unattributable.get_or_insert_with(|| alloc::format!("phase {phase}"));
+                continue;
             }
-            continue;
         };
-        // A unit that is not an energy unit is not this sample's problem to solve — skip it
-        // and keep looking, rather than abandoning readings that come after it.
-        let Some(exponent) = unit_exponent(sample.unit) else {
-            warnings.push(Warning::new(
-                WarningKind::UnknownEnergyUnit,
-                sample.unit.unwrap_or_default(),
-            ));
+        if let Some(location) = sample.location.filter(|location| *location != "Outlet") {
+            unattributable.get_or_insert_with(|| alloc::format!("location {location}"));
             continue;
-        };
-        // The multiplier scales the measurand; the unit is a separate conversion. Part 2
-        // says so explicitly, and applying them in the other order gives the same answer only
-        // because both are powers of ten.
-        let converted = value
-            .checked_pow10(sample.multiplier.unwrap_or(0))
-            .and_then(|scaled| scaled.checked_pow10(exponent));
-        let Some(wh) = converted else {
-            warnings.push(Warning::new(
-                WarningKind::UnrepresentableReading,
-                alloc::format!("{value} with multiplier {}", sample.multiplier.unwrap_or(0)),
-            ));
-            continue;
-        };
-        let reading = EnergyReading {
+        }
+        let context = sample.context.unwrap_or("Sample.Periodic");
+        let slot = *index.entry((sample.entry, context)).or_insert_with(|| {
+            groups.push(EnergyGroup::default());
+            groups.len() - 1
+        });
+        let reading = energy_in_wh(&sample, warnings).map(|wh| EnergyReading {
             wh,
             context: sample.context.map(alloc::string::ToString::to_string),
             signed: sample.signed.and_then(Result::ok),
-        };
-        let in_context = preferred_context.is_some_and(|wanted| sample.context == Some(wanted));
-        for slot in [Some(&mut best), in_context.then_some(&mut best_in_context)]
-            .into_iter()
-            .flatten()
-        {
-            if slot.is_none() || prefer == Prefer::Last {
-                *slot = Some(reading.clone());
-            }
+        });
+        groups[slot].add(line, reading, prefer);
+    }
+
+    let readings: Vec<EnergyReading> = groups.into_iter().filter_map(EnergyGroup::total).collect();
+    if let (true, Some(what)) = (readings.is_empty(), unattributable) {
+        warnings.push(Warning::new(WarningKind::UnattributableReading, what));
+    }
+    let pick = |candidates: &mut dyn DoubleEndedIterator<Item = &EnergyReading>| {
+        match prefer {
+            Prefer::First => candidates.next(),
+            Prefer::Last => candidates.next_back(),
+        }
+        .cloned()
+    };
+    preferred_context
+        .and_then(|wanted| {
+            pick(
+                &mut readings
+                    .iter()
+                    .filter(|reading| reading.context.as_deref() == Some(wanted)),
+            )
+        })
+        .or_else(|| pick(&mut readings.iter()))
+}
+
+/// The energy registers of one instant and context: the total, and the lines it is made of.
+#[cfg(any(feature = "v1_6", feature = "v2_0_1", feature = "v2_1"))]
+#[derive(Default)]
+struct EnergyGroup {
+    total: Option<EnergyReading>,
+    lines: [Option<EnergyReading>; 3],
+    /// A line was reported that could not be read, so the lines do not add up to the total.
+    incomplete: bool,
+}
+
+#[cfg(any(feature = "v1_6", feature = "v2_0_1", feature = "v2_1"))]
+impl EnergyGroup {
+    fn add(&mut self, line: Option<usize>, reading: Option<EnergyReading>, prefer: Prefer) {
+        self.incomplete |= line.is_some() && reading.is_none();
+        let slot = line.map_or(&mut self.total, |line| &mut self.lines[line]);
+        if reading.is_some() && (slot.is_none() || prefer == Prefer::Last) {
+            *slot = reading;
         }
     }
-    best_in_context.or(best)
+
+    fn total(self) -> Option<EnergyReading> {
+        if self.total.is_some() || self.incomplete {
+            return self.total;
+        }
+        self.lines
+            .into_iter()
+            .flatten()
+            .map(Some)
+            .reduce(|sum, line| {
+                let (sum, line) = (sum?, line?);
+                Some(EnergyReading {
+                    wh: sum.wh.checked_add(line.wh)?,
+                    context: sum.context,
+                    // A signed record of one line is not the signed form of their sum.
+                    signed: None,
+                })
+            })
+            .flatten()
+    }
+}
+
+/// One sample's register in Wh, or `None` with a warning when it cannot be read.
+#[cfg(any(feature = "v1_6", feature = "v2_0_1", feature = "v2_1"))]
+fn energy_in_wh(sample: &Sample<'_>, warnings: &mut Vec<Warning>) -> Option<Decimal> {
+    let Some(value) = sample.value else {
+        if let Some(text) = sample.unreadable_value {
+            warnings.push(Warning::new(WarningKind::UnreadableReading, text));
+        }
+        return None;
+    };
+    let Some(exponent) = unit_exponent(sample.unit) else {
+        warnings.push(Warning::new(
+            WarningKind::UnknownEnergyUnit,
+            sample.unit.unwrap_or_default(),
+        ));
+        return None;
+    };
+    // The multiplier scales the measurand; the unit is a separate conversion. Part 2 says so
+    // explicitly, and applying them in the other order gives the same answer only because both
+    // are powers of ten.
+    let converted = value
+        .checked_pow10(sample.multiplier.unwrap_or(0))
+        .and_then(|scaled| scaled.checked_pow10(exponent));
+    if converted.is_none() {
+        warnings.push(Warning::new(
+            WarningKind::UnrepresentableReading,
+            alloc::format!("{value} with multiplier {}", sample.multiplier.unwrap_or(0)),
+        ));
+    }
+    converted
 }
 
 /// How many powers of ten separate a unit from Wh, or `None` when the unit is not an energy
@@ -615,13 +712,14 @@ mod v16_conversion {
     /// * a signed meter value, which with `format: SignedData` is a whole JSON document in
     ///   that same string (OCA SMV §3.2.1).
     fn samples(values: &[v1_6::MeterValue]) -> impl Iterator<Item = Sample<'_>> {
-        values.iter().flat_map(|entry| {
-            entry.sampled_value.iter().map(|sample| {
+        values.iter().enumerate().flat_map(|(index, entry)| {
+            entry.sampled_value.iter().map(move |sample| {
                 let signed = sample.signed_meter_value();
                 // A `SignedData` sample's `value` is a JSON document by design: not an
                 // unreadable measurement, but not a measurement at all.
                 let measurement = signed.is_none().then(|| sample.value.parse::<Decimal>());
                 Sample {
+                    entry: index,
                     measurand: sample.measurand.as_ref().map(v1_6::Measurand::as_str),
                     unit: sample.unit.as_ref().map(v1_6::UnitOfMeasure::as_str),
                     multiplier: None,
@@ -675,6 +773,7 @@ mod v16_conversion {
                 connector_id: Some(start.connector_id),
                 seq_no: None,
                 id_token: Some(start.id_tag.clone()),
+                offline: false,
                 // 1.6 states meterStart and meterStop as whole Wh, so they are exact as they
                 // stand — there is no resolution claim to lose.
                 meter_start: Some(EnergyReading {
@@ -701,6 +800,7 @@ mod v16_conversion {
                     .reason
                     .as_ref()
                     .map(|reason| reason.as_str().to_string()),
+                offline: false,
                 // `meterStop` is the meter's own register, which in the OCA's example
                 // message is its *lifetime* total while the signed record beside it reports
                 // the session. They are not the same quantity; see `crate::metering`.
@@ -769,8 +869,9 @@ macro_rules! observe_2x {
             /// One sampled value of this version, reduced to what the energy extraction reads.
             fn samples(values: &[crate::$module::MeterValue]) -> impl Iterator<Item = Sample<'_>> {
                 use crate::$module as v;
-                values.iter().flat_map(|entry| {
-                    entry.sampled_value.iter().map(|sample| Sample {
+                values.iter().enumerate().flat_map(|(index, entry)| {
+                    entry.sampled_value.iter().map(move |sample| Sample {
+                        entry: index,
                         measurand: sample.measurand.as_ref().map(v::Measurand::as_str),
                         unit: sample
                             .unit_of_measure
@@ -849,6 +950,7 @@ macro_rules! observe_2x {
                                     .id_token
                                     .as_ref()
                                     .map(|token| token.id_token.clone()),
+                                offline: event.offline.unwrap_or(false),
                                 meter_start: energy(
                                     Prefer::First,
                                     v::ReadingContext::TransactionBegin.as_str(),
@@ -872,6 +974,7 @@ macro_rules! observe_2x {
                                     .stopped_reason
                                     .as_ref()
                                     .map(|reason| reason.as_str().to_string()),
+                                offline: event.offline.unwrap_or(false),
                                 meter_stop: energy(
                                     Prefer::Last,
                                     v::ReadingContext::TransactionEnd.as_str(),
@@ -890,6 +993,13 @@ macro_rules! observe_2x {
                                 connector_id,
                                 charging_state,
                                 seq_no: Some(event.seq_no),
+                                id_token: event
+                                    .id_token
+                                    .as_ref()
+                                    .filter(|_| {
+                                        event.trigger_reason != v::TriggerReason::StopAuthorized
+                                    })
+                                    .map(|token| token.id_token.clone()),
                                 meter: energy_from_samples(
                                     samples(entries),
                                     Prefer::Last,
@@ -1122,10 +1232,22 @@ fn to_ledger_event_inner(
         event.meter_wh = Some(reading.wh);
     }
     match &observed.event {
-        DomainEvent::TransactionStarted { id_token, .. } => event.id_token.clone_from(id_token),
-        DomainEvent::TransactionUpdated { offline, .. } => event.offline = *offline,
-        DomainEvent::TransactionEnded { stopped_reason, .. } => {
+        DomainEvent::TransactionStarted {
+            id_token, offline, ..
+        }
+        | DomainEvent::TransactionUpdated {
+            id_token, offline, ..
+        } => {
+            event.id_token.clone_from(id_token);
+            event.offline = *offline;
+        }
+        DomainEvent::TransactionEnded {
+            stopped_reason,
+            offline,
+            ..
+        } => {
             event.stopped_reason.clone_from(stopped_reason);
+            event.offline = *offline;
         }
         _ => {}
     }
@@ -1153,6 +1275,7 @@ pub const COVERED_ACTIONS: &[&str] = &[
 #[cfg(all(test, feature = "v1_6", feature = "v2_1"))]
 mod tests {
     use super::*;
+    use crate::decimal;
     use crate::{v1_6, v2_1};
 
     #[test]
@@ -1738,5 +1861,99 @@ mod tests {
         // A heartbeat is not transaction-related, and says so.
         let observed = observe_v21(&v2_1::CsRequest::Heartbeat(v2_1::HeartbeatRequest::new()));
         assert!(to_ledger_event(&identity, &observed).is_none());
+    }
+
+    fn energy_event(
+        kind: v2_1::TransactionEventEnum,
+        trigger: v2_1::TriggerReason,
+        samples: Vec<v2_1::SampledValue>,
+    ) -> v2_1::TransactionEventRequest {
+        let at = DateTime::parse("2024-01-01T00:30:00Z").unwrap();
+        v2_1::TransactionEventRequest::new(kind, at, trigger, 1, v2_1::Transaction::new("tx-1"))
+            .with_meter_value(alloc::vec![v2_1::MeterValue::new(samples, at)])
+    }
+
+    /// What an `Ended` event with these samples is billed by, and the warnings.
+    fn closing(samples: Vec<v2_1::SampledValue>) -> (Option<Decimal>, Vec<WarningKind>) {
+        let observed = observe_v21(&v2_1::CsRequest::TransactionEvent(energy_event(
+            v2_1::TransactionEventEnum::Ended,
+            v2_1::TriggerReason::EVCommunicationLost,
+            samples,
+        )));
+        let DomainEvent::TransactionEnded { meter_stop, .. } = observed.event else {
+            panic!("{:?}", observed.event)
+        };
+        (
+            meter_stop.map(|reading| reading.wh),
+            observed.warnings.iter().map(|w| w.kind).collect(),
+        )
+    }
+
+    fn on(phase: &str, wh: i64) -> v2_1::SampledValue {
+        v2_1::SampledValue::new(Decimal::from(wh)).with_phase(v2_1::Phase::from_wire(phase))
+    }
+
+    #[test]
+    fn a_register_per_line_is_summed_and_a_reported_total_wins() {
+        let total = || v2_1::SampledValue::new(Decimal::from(6001));
+        let lines = || alloc::vec![on("L1", 1000), on("L2", 2000), on("L3-N", 3000)];
+        assert_eq!(closing(lines()), (Some(decimal!(6000)), Vec::new()));
+        assert_eq!(closing(alloc::vec![on("L1", 1000)]).0, Some(decimal!(1000)));
+        let mut with_total = lines();
+        with_total.insert(0, total());
+        assert_eq!(closing(with_total).0, Some(decimal!(6001)));
+
+        // A line that cannot be read makes the rest no total.
+        let mut broken = lines();
+        broken[1].unit_of_measure = Some(v2_1::UnitOfMeasure::new().with_unit("furlong"));
+        assert_eq!(
+            closing(broken),
+            (None, alloc::vec![WarningKind::UnknownEnergyUnit])
+        );
+    }
+
+    #[test]
+    fn a_register_from_elsewhere_is_not_the_transactions() {
+        let inlet =
+            || v2_1::SampledValue::new(Decimal::from(9000)).with_location(v2_1::Location::Inlet);
+        let outlet = v2_1::SampledValue::new(Decimal::from(8000));
+        assert_eq!(
+            closing(alloc::vec![outlet, inlet()]),
+            (Some(decimal!(8000)), Vec::new())
+        );
+        for sample in [inlet(), on("N", 5), on("L1-L2", 5)] {
+            assert_eq!(
+                closing(alloc::vec![sample]),
+                (None, alloc::vec![WarningKind::UnattributableReading])
+            );
+        }
+    }
+
+    /// The token arrives on an `Updated` when the cable came first, and any event may have
+    /// happened offline.
+    #[test]
+    fn the_token_and_the_offline_flag_reach_the_ledger_from_every_event() {
+        use v2_1::{TransactionEventEnum as Event, TriggerReason as Trigger};
+
+        let identity = crate::types::Identity::new("CS-0001").unwrap();
+        let ledger_event = |kind, trigger| {
+            let mut request = energy_event(kind, trigger, Vec::new());
+            request.meter_value = None;
+            request.offline = Some(true);
+            request.id_token = Some(v2_1::IdToken::new("CARD-1", "ISO14443"));
+            let observed = observe_v21(&v2_1::CsRequest::TransactionEvent(request));
+            to_ledger_event(&identity, &observed).unwrap()
+        };
+        let started = ledger_event(Event::Started, Trigger::Authorized);
+        let updated = ledger_event(Event::Updated, Trigger::Authorized);
+        let stopping = ledger_event(Event::Updated, Trigger::StopAuthorized);
+        let ended = ledger_event(Event::Ended, Trigger::StopAuthorized);
+        for event in [&started, &updated, &stopping, &ended] {
+            assert!(event.offline, "{event:?}");
+        }
+        assert_eq!(started.id_token.as_deref(), Some("CARD-1"));
+        assert_eq!(updated.id_token.as_deref(), Some("CARD-1"));
+        // Maybe another card of the group: not the one the transaction is billed to.
+        assert_eq!(stopping.id_token, None);
     }
 }

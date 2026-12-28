@@ -24,6 +24,8 @@ What the crate defends, against whom, and with what:
 |---|---|---|
 | On the network, no credentials | connect, speak nonsense, open sockets and go quiet | TLS (1.2/1.3 only, no configuration below that), the authenticator, `max_pending_handshakes` and `handshake_timeout` |
 | Recording traffic today to decrypt later | store TLS sessions until a quantum computer breaks classical key exchange | TLS 1.3 offers and prefers the hybrid `X25519MLKEM768` first — set in code, independent of the rustls patch release a lockfile resolves |
+| On the path, able to block TLS | push a station to a slot with a lower security profile and read its password there | after connecting with a higher profile, the station removes the lower ones (A05.FR.06) |
+| Breaking P-256 | impersonate a CSMS or a station | `p384_only()`: P-384 for key exchange, handshake signature and every certificate (OCA-SecAdv-2026-001) |
 | A compromised charging station | send anything a station may send, under its own identity | the 401 on a username/identity mismatch, per-session bounds, the payload-size cap; work sized by what it sent, never by a number it chose |
 | A station impersonating another | — | the username-versus-identity check (A00.FR.207), enforced before the application's authenticator sees the request |
 | A Local Controller in the path | read and rewrite every OCPP-J frame; TLS terminates at it | Part 4 chapter 7 JWS signed messages with `SignaturePolicy::Required` |
@@ -49,7 +51,8 @@ run on security profile 1 in production. The builders refuse to make either easy
   independent validator in the test suite.
 - **Dependencies**: `cargo deny` on every push (advisories, licences, sources).
 - **TLS**: a test reads the first key share of a real ClientHello and the group a client and
-  server negotiate.
+  server negotiate. `tests/p384.rs` runs security profiles 2 and 3 with P-384 alone, over TLS 1.2
+  and 1.3, and installs, signs and renews a station certificate through OCPP.
 
 See the [security guide](https://hupe1980.github.io/ocpp-kit/docs/security/) for the profiles,
 passwords, TLS and signed messages.

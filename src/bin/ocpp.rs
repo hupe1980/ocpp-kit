@@ -15,11 +15,10 @@
 use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
 use std::process::ExitCode;
-use std::time::Duration;
 
 use ocpp_kit::RawValue;
 use ocpp_kit::decode::DecodeOptions;
-use ocpp_kit::engine::IncomingRequest;
+use ocpp_kit::engine::{CallOptions, IncomingRequest};
 use ocpp_kit::message::ActionName;
 use ocpp_kit::metering::SignedMeterValue;
 use ocpp_kit::rpc::{CallError, Frame};
@@ -27,6 +26,7 @@ use ocpp_kit::transport::{
     Auth, AuthOutcome, BasicAuthPassword, BoxFuture, Csms, Ctx, Handler, SecurityProfile,
     SessionEvent, Station,
 };
+use ocpp_kit::types::DateTime;
 use ocpp_kit::{Version, v1_6, v2_0_1, v2_1};
 
 fn main() -> ExitCode {
@@ -478,20 +478,22 @@ fn run_csms(args: &mut Args) -> Result<(), String> {
                 );
                 AuthOutcome::accept()
             })
-            .handler(Echo)
+            .handler(Mock)
             .build()
             .map_err(|error| error.to_string())?;
 
         let mut events = csms.handle().events();
         tokio::spawn(async move {
-            while let Ok(event) = events.recv().await {
+            while let Some(event) = events.recv().await {
                 match event {
                     SessionEvent::Opened {
                         identity, version, ..
                     } => {
                         eprintln!("+ {identity} (OCPP {version})");
                     }
-                    SessionEvent::Closed { identity, reason } => {
+                    SessionEvent::Closed {
+                        identity, reason, ..
+                    } => {
                         eprintln!("- {identity}: {reason}");
                     }
                     SessionEvent::RateLimited { identity } => {
@@ -524,7 +526,7 @@ fn run_station(args: &mut Args) -> Result<(), String> {
             .map_err(|error| error.to_string())?
             .url(url)
             .versions(versions)
-            .handler(Echo);
+            .handler(Mock);
         builder = match password {
             Some(password) => builder
                 .security_profile(SecurityProfile::BasicAuth)
@@ -541,32 +543,41 @@ fn run_station(args: &mut Args) -> Result<(), String> {
 
         let mut events = handle.events();
         tokio::spawn(async move {
-            while let Ok(event) = events.recv().await {
+            while let Some(event) = events.recv().await {
                 eprintln!("  {event:?}");
             }
         });
 
-        // A mock station does the one thing every station must do first.
-        let boot = handle
-            .call(v2_1::BootNotificationRequest::new(
-                v2_1::ChargingStation::new("ocpp", "ocpp-kit"),
-                v2_1::BootReason::PowerUp,
-            ))
+        // A mock station does the one thing every station must do first. Its payload depends
+        // on the version, which is only known once the CSMS has chosen one.
+        let version = handle
+            .wait_connected()
+            .await
+            .map_err(|ended| ended.to_string())?;
+        let payload = if version == Version::V1_6 {
+            r#"{"chargePointVendor":"ocpp-kit","chargePointModel":"ocpp"}"#
+        } else {
+            r#"{"reason":"PowerUp","chargingStation":{"vendorName":"ocpp-kit","model":"ocpp"}}"#
+        };
+        let payload =
+            RawValue::from_string(payload.to_owned()).map_err(|error| error.to_string())?;
+        let answer = handle
+            .call_raw("BootNotification", payload, CallOptions::default())
             .await
             .map_err(|error| error.to_string())?;
-        println!("boot: {:?}, interval {}s", boot.status, boot.interval);
+        let boot = answer.payload().map_or("no answer", RawValue::get);
+        println!("boot (OCPP {version}): {boot}");
 
-        loop {
-            tokio::time::sleep(Duration::from_secs(3600)).await;
-        }
+        Err(handle.closed().await.to_string())
     })
 }
 
-/// Answers `DataTransfer` and refuses everything else, so the mock peers are useful for
-/// checking connectivity without pretending to implement the protocol.
-struct Echo;
+/// Accepts a `BootNotification`, answers a `Heartbeat`, and acknowledges whatever the schema
+/// lets it acknowledge with an empty response. Everything else is `NotSupported`: a mock that
+/// made up a status would be pretending to implement the protocol.
+struct Mock;
 
-impl Handler for Echo {
+impl Handler for Mock {
     fn on_request(
         &self,
         ctx: Ctx,
@@ -574,8 +585,21 @@ impl Handler for Echo {
     ) -> BoxFuture<'_, Result<Box<RawValue>, CallError>> {
         Box::pin(async move {
             eprintln!("  <- {} {}", request.action, request.payload.get());
-            let _ = ctx;
-            Err(CallError::not_supported(&request.action))
+            let now = DateTime::now();
+            let answer = match request.action.as_str() {
+                "BootNotification" => {
+                    format!(r#"{{"status":"Accepted","currentTime":"{now}","interval":300}}"#)
+                }
+                "Heartbeat" => format!(r#"{{"currentTime":"{now}"}}"#),
+                _ => "{}".to_owned(),
+            };
+            RawValue::from_string(answer)
+                .ok()
+                .and_then(|answer| {
+                    let strict = DecodeOptions::strict();
+                    transcode(ctx.version(), &request.action, true, &answer, &strict).ok()
+                })
+                .ok_or_else(|| CallError::not_supported(&request.action))
         })
     }
 }

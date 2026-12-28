@@ -1,12 +1,10 @@
 +++
 title = "Domain building blocks"
-description = "Device model, 1.6 configuration keys, transaction rules, local authorization, smart charging (composite schedules, plans, wire profiles), an idempotent CSMS transaction ledger and phase-aware telemetry."
+description = "OCPP building blocks in Rust: device model, transaction rules, local authorization, smart charging, V2X and DER control, an idempotent CSMS ledger and telemetry."
 weight = 70
 +++
 
-Components, not a framework. Each one owns a piece of OCPP that is fiddly enough to be worth
-getting right once, and none of them assume anything about how the rest of your application is
-organised.
+Components, not a framework: use one without the others.
 
 ## Station-side (`station`)
 
@@ -101,6 +99,10 @@ assert_eq!(known.len(), 1);
 assert_eq!(unknown, vec!["WhateverKey".to_string()]);
 ```
 
+`AuthorizationKey` is `Access::WriteOnly`: `report` names it without its value, and only
+`ConfigurationKeys::get`, for the station itself, returns it. Key names are found in any case, as are
+the component and variable names of the device model.
+
 Declare only what the station really implements: the `unknownKey` list is how a CSMS discovers
 what a station supports.
 
@@ -154,6 +156,11 @@ Two subtleties a level-triggered reading gets wrong, and both have consequences:
   two rather than being a seventh boolean you could set inconsistently with them.
   `with_defaults()` uses it, because Table 62 makes it the OCPP 1.6-compatible configuration.
 
+When none of the stop points went away — a remote stop, a reset, a fault, the driver's own stop —
+`machine.stop(StopCause::Remote, now)` ends the transaction. Each `StopCause` carries the
+`triggerReason` and `stoppedReason` the specification pairs, so a remote stop is `RemoteStop` /
+`Remote` and only a fault is an `AbnormalCondition`.
+
 `resume` restores a transaction a reboot interrupted — with the conditions that held when the
 station went down, so the stop rule still has a transition to detect.
 
@@ -178,14 +185,16 @@ gives three `Required` variables to answer:
 | Local anything else | refuse | **ask the CSMS anyway** |
 | Nothing local knows it | `OfflineTxForUnknownIdEnabled` decides | ask the CSMS |
 
-The middle row is the one that surprises people, and it is C10 step 3 verbatim: *"If the
-IdToken is not known, **or the IdToken is not Accepted**, the Charging Station sends an
-AuthorizeRequest."* A stale `Blocked` in a local list is a reason to ask, not a reason to
-refuse — the CSMS is the authority, and it may have changed its mind since the list was last
-synchronised.
+The middle row is C10 step 3: *"If the IdToken is not known, **or the IdToken is not Accepted**,
+the Charging Station sends an AuthorizeRequest."* A `Blocked` in a local list may be stale.
 
-A token is its value **and** its type (C01.FR.25): `IdToken::new("04A2", "ISO14443")` and
-`IdToken::new("04A2", "Local")` are two tokens, and a 1.6 `idTag` is `IdToken::tag`. The cache
+With `LocalAuthorizeOffline` off, a token the list or the cache knows does not start offline
+either: it is not an unknown one.
+
+A token is its value **and** its type (C01.FR.25), both compared without case:
+`IdToken::new("04A2", "ISO14443")` and `IdToken::new("04A2", "Local")` are two tokens, and a 1.6
+`idTag` is `IdToken::tag`. The CSMS may limit a token to some EVSEs (`IdTokenInfo::at_evses`,
+C01.FR.20); `decide` takes the EVSE and does not accept it at another. The cache
 never stores a `Central` token (C05.FR.02), and with `with_lifetime(AuthCacheLifeTime)` an entry
 without its own `cacheExpiryDateTime` expires that long after the CSMS last answered for it.
 
@@ -210,57 +219,74 @@ authorizer.list.update(
 authorizer.remember(cached.clone(), IdTokenInfo::accepted(), now);
 
 // Online, a local refusal is a reason to ask the CSMS (C10).
-assert_eq!(authorizer.decide(&blocked, true, now), Decision::AskCsms);
+assert_eq!(authorizer.decide(&blocked, Some(1), true, now), Decision::AskCsms);
 
 // Offline there is nobody to appeal to, so it stands.
 assert!(matches!(
-    authorizer.decide(&blocked, false, now),
+    authorizer.decide(&blocked, Some(1), false, now),
     Decision::Local { source: LocalSource::LocalList, .. }
 ));
 
 // With LocalPreAuthorize, the cache answers while online too (C06).
 assert!(matches!(
-    authorizer.decide(&cached, true, now),
+    authorizer.decide(&cached, Some(1), true, now),
     Decision::Local { source: LocalSource::Cache, .. }
 ));
 
 // The same value under another type is not the same token.
 assert_eq!(
-    authorizer.decide(&IdToken::new("CACHED", "Local"), false, now),
+    authorizer.decide(&IdToken::new("CACHED", "Local"), Some(1), false, now),
     Decision::OfflineUnknown { start_anyway: false }
 );
 ```
 
 A differential `SendLocalList` whose version does not advance is refused
 (`UpdateStatus::VersionMismatch`), which is what stops two out-of-order updates from silently
-reordering the list.
+reordering the list. An update that names a token twice is refused as well (D01.FR.06).
 
 ## Smart charging (both sides)
 
-Smart charging is the one part of OCPP that hands you a *calculation*. `smart_charging` needs no
+`smart_charging` needs no
 feature and no `std`: a station uses it to apply profiles, a CSMS or a home energy manager to
 build them.
 
 ```rust
-use ocpp_kit::decimal;
+use ocpp_kit::{Version, decimal};
 use ocpp_kit::smart_charging::{
-    Period, ProfileKind, ProfileStore, Purpose, RateUnit, Schedule, Profile,
+    ActiveTransaction, ClearCriteria, Period, ProfileKind, ProfileStore, Purpose, RateUnit,
+    Schedule, SetRefusal, Profile,
 };
 use ocpp_kit::types::DateTime;
 
 let start = DateTime::parse("2024-01-01T00:00:00Z").unwrap();
-let mut store = ProfileStore::new();
+let mut store = ProfileStore::new(Version::V2_1);
 
-store.install(Profile::new(1, 0, Purpose::TxDefaultProfile, ProfileKind::Absolute,
-    Schedule::new(1, RateUnit::A, vec![Period::new(0, decimal!(32))]).starting(start)));
-store.install(Profile::new(2, 0, Purpose::ChargingStationMaxProfile, ProfileKind::Absolute,
-    Schedule::new(1, RateUnit::A, vec![Period::new(0, decimal!(20)), Period::new(1800, decimal!(40))]).starting(start)));
+// A SetChargingProfile: `Ok` is Accepted, an error is Rejected with a `reason_code()`.
+// The second argument is the transaction running at the EVSE.
+store.set(Profile::new(1, 0, Purpose::TxDefaultProfile, ProfileKind::Absolute,
+    Schedule::new(1, RateUnit::A, vec![Period::new(0, decimal!(32))]).starting(start)), None).unwrap();
+store.set(Profile::new(2, 0, Purpose::ChargingStationMaxProfile, ProfileKind::Absolute,
+    Schedule::new(1, RateUnit::A, vec![Period::new(0, decimal!(20)), Period::new(1800, decimal!(40))]).starting(start)), None).unwrap();
 
-let composite = store.composite(1, start, 3600, RateUnit::A, None);
+let tx = ActiveTransaction::new("tx-1", start);
+let composite = store.composite(1, start, 3600, RateUnit::A, Some(tx));
 // First the station ceiling binds, then the session profile does.
 assert_eq!(composite.periods[0].limit, Some(decimal!(20)));
 assert_eq!(composite.periods[1].limit, Some(decimal!(32)));
+
+// Another profile at a stack level that is taken.
+let duplicate = Profile::new(3, 0, Purpose::TxDefaultProfile, ProfileKind::Relative,
+    Schedule::new(1, RateUnit::A, vec![Period::new(0, decimal!(6))]));
+assert_eq!(store.set(duplicate, None), Err(SetRefusal::DuplicateProfile));
+
+// A ClearChargingProfile: how many went, none meaning Unknown.
+assert_eq!(store.clear(&ClearCriteria { id: Some(1), ..ClearCriteria::default() }), 1);
 ```
+
+`set` and `clear` are the CSMS's side and follow the store's version: in 1.6 a profile replaces the
+one with its purpose and stack level, in 2.x that is a `DuplicateProfile`. External constraints and
+local generation come from the station itself, through `install` and `remove`, and no CSMS request
+changes them.
 
 Limits are exact decimals, so two steps merge when they say the *same* number rather than
 when they are within an epsilon of each other, and an ampere-to-watt conversion is a decimal
@@ -272,6 +298,10 @@ configured, for exactly the stretch in which the EVSE may draw its rated maximum
 `GetCompositeSchedule` has to name a number, so `CompositeSchedule::fill_gaps(rated_maximum)`
 supplies one at the boundary, where the caller knows what the hardware can deliver.
 
+Without a transaction, the answer is what one starting now would get from the default profiles
+(K08.FR.06). A schedule holds at most 1024 steps, as the message does: one that would need more is
+cut, with `truncated` set and `duration` saying how far it reaches.
+
 The rules are Part 2 §3.5 and §3.6, which say different things and are easy to conflate:
 
 * **Within a purpose**, the *leading* schedule is the one that "has a schedule period defined
@@ -282,12 +312,14 @@ The rules are Part 2 §3.5 and §3.6, which say different things and are easy to
 * **Across purposes**, the composite is "the lowest charging limit … among the leading
   profiles of the different purposes". `ChargingStationMaxProfile` and
   `ChargingStationExternalConstraints` are two of those purposes, not post-hoc ceilings.
-* A `TxProfile` **replaces** the `TxDefaultProfile`, and `PriorityCharging` overrules both.
+* A `TxProfile` **replaces** the `TxDefaultProfile`, and `PriorityCharging` overrules both once it
+  is activated (`ActiveTransaction::priority`, K21) — installing it changes nothing.
 * `LocalGeneration` is **added on top** of the result — it is capacity the site produces, and
-  minimising with it would turn a solar array into a cap.
+  minimising with it would turn a solar array into a cap. Alone it constrains nothing.
 
 Recurring profiles repeat daily or weekly, validity windows bound a profile, and limits
-convert between amperes and watts from the supply parameters.
+convert between amperes and watts from the supply parameters — W to A rounded down, so a converted
+limit is never above the original.
 
 ### From a plan to a profile
 
@@ -328,7 +360,8 @@ Send one profile per plan, not per slot: a 2.1 station may refuse frequent `SetC
 `Profile::to_v1_6` / `to_v2_0_1` / `to_v2_1` and `set_request_*` send a profile;
 `Profile::from_v1_6(&wire, connector)` / `from_v2_0_1` / `from_v2_1` read one. What a side cannot
 carry with its meaning is a `ConversionError`, never a default: a non-integer 1.6 transaction id, a
-purpose the version lacks, a 2.1 `Dynamic` profile or a V2X period. Every request validates against
+purpose the version lacks, a 2.1 `Dynamic` profile or a V2X period. 1.6 rates have one decimal: a
+limit is cut to it and `minChargingRate` raised to it. Every request validates against
 its version's schema.
 
 ### Bidirectional charging (2.1)
@@ -378,7 +411,7 @@ let every_second = follow.update_setpoint(Setpoint::discharge(w(2400))?)?;
 | `setpoint` is signed, `dischargeLimit` negative, but the EV's `maxDischargePower` is positive | nothing takes a signed discharge: `Setpoint::discharge(w)` and `discharge_at_most(w)` take magnitudes and the wire gets the sign |
 | A `Dynamic` profile keeps its last setpoint until its `duration` runs out (K28.FR.13) | `DynamicSetpoint::new` *requires* that fallback — a crashed controller cannot leave the EV discharging |
 | A Dynamic profile is one schedule with one period at 0 (K28.FR.01/02); `dynUpdateInterval` only on Dynamic (K28.FR.04) | built that way; `pull_every` sets the interval, `pull_response` answers the station's pull |
-| An update carries no `operationMode` | `update` refuses to change the mode: send a new profile |
+| An update carries no `operationMode`, and only new values | `update` refuses to change the mode or to drop a limit: send a new profile |
 | A mode the station does not list is rejected (Q09.FR.01) | checked against `SupportedOperationModes`; `OperationModes::MANDATORY` when it reports none |
 
 A V2X plan merges only identical neighbours (setpoints are targets, not ceilings).
@@ -487,6 +520,9 @@ It also detects gaps — an offline period whose queue overflowed shows up as
 `AppliedWithGap { missing }`, the absent `seqNo`s as ranges (`[4..=6]`). The cost is linear in
 the events received, never in a `seqNo` the station chose. It folds 1.6's `StartTransaction` / `MeterValues` /
 `StopTransaction` into the same model through `ingest_unsequenced`.
+
+The start and stop registers are the `Started` and `Ended` events'. Where one is missing, the
+reading with the lowest or highest `seqNo` stands in, whatever order the events arrived in.
 
 ### The energy figures
 
@@ -597,7 +633,9 @@ The model is **deliberately lossy** — it keeps what almost every CSMS needs an
 the typed original whenever the detail matters. `COVERED_ACTIONS` lists what it models.
 
 Each transaction event carries what a CDR needs and a meter reading cannot supply: the
-`charging_state` the station reports, and the `evse_id` / `connector_id` the session is at.
+`charging_state` the station reports, the `evse_id` / `connector_id` the session is at, and whether
+it happened `offline`. The token is on whichever event reports it — an `Updated` one when the cable
+came first — but never the token that only stopped the charging.
 
 ```rust,no_run
 # use ocpp_kit::csms::events::DomainEvent;
@@ -667,6 +705,9 @@ rather than two. Three 1.6 asymmetries live behind it:
   transaction it is: an `Ended` event prefers the `Transaction.End` sample and falls back to
   the last, a `Started` event prefers `Transaction.Begin` and falls back to the first.
 
+Only the outlet's register counts, and the reading without a `phase` is the total. A station that
+reports the lines only has them summed, per instant and context, unless one of them is unreadable.
+
 ### Warnings
 
 Most of what the model drops is detail a CSMS does not need. Some of it is not:
@@ -682,14 +723,11 @@ for warning in &observed.warnings {
 ```
 
 `WarningKind` covers unreadable signed data, an unreadable 1.6 reading of any measurand, an
-energy register in a unit that is not an energy unit, any other measurand in a unit the kit does
-not know, and a value out of range. A warning's `Display` is one line: its detail is whatever the
-station sent, with control characters escaped. Each is a station saying something
-malformed about a value that decides money, and each otherwise fails silently: a station that
-*claims* to send signed meter data and sends something unparseable looks, through the funnel
-alone, exactly like one sending none.
+energy register in a unit that is not an energy unit, energy registers none of which is the
+connector's total, any other measurand in a unit the kit does not know, and a value out of range. A
+warning's `Display` is one line: its detail is whatever the station sent, with control characters
+escaped.
 
 No schema catches them. 1.6 types a sampled value as a plain `string` with no numeric
 constraint, so `"L"` is a *conforming* reading; 2.x puts no bound on
-`unitOfMeasure.multiplier`, so `10¹⁰⁹` conforms too. Both are schema-valid messages no CSMS
-can bill, which is why the funnel reports them and the validator cannot.
+`unitOfMeasure.multiplier`, so `10¹⁰⁹` conforms too.

@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 
-{% block seo_title %}{{ page.title }} · ocpp-kit{% endblock %}
+{% block seo_title %}{{ page.title }} · ocpp-kit, OCPP for Rust{% endblock %}
 {% block seo_description %}{{ page.description | default(value=config.description) }}{% endblock %}
 {% block canonical %}{{ page.permalink }}{% endblock %}
 {% block og_type %}article{% endblock %}
@@ -10,7 +10,7 @@
 {% block twitter_title %}{{ page.title }}{% endblock %}
 {% block twitter_description %}{{ page.description | default(value=config.description) }}{% endblock %}
 
-{% block structured_data %}{"@context":"https://schema.org","@type":"TechArticle","headline":"{{ page.title }}","description":"{{ page.description | default(value=config.description) }}","url":"{{ page.permalink }}","isPartOf":{"@type":"WebSite","name":"ocpp-kit","url":"{{ config.base_url }}/"},"author":{"@type":"Person","name":"{{ config.extra.author }}"},"inLanguage":"en"}{% endblock %}
+{% block structured_data %}{"@context":"https://schema.org","@graph":[{"@type":"TechArticle","headline":"{{ page.title }}","description":"{{ page.description | default(value=config.description) }}","url":"{{ page.permalink }}","isPartOf":{"@type":"WebSite","name":"ocpp-kit","url":"{{ config.base_url }}/"},"author":{"@type":"Person","name":"{{ config.extra.author }}"},"inLanguage":"en"},{"@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"ocpp-kit","item":"{{ config.base_url }}/"},{"@type":"ListItem","position":2,"name":"Documentation","item":"{{ get_url(path='@/docs/_index.md') }}"},{"@type":"ListItem","position":3,"name":"{{ page.title }}","item":"{{ page.permalink }}"}]}]}{% endblock %}
 
 {% block content %}
 <div class="wrap docs">

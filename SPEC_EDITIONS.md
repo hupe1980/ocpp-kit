@@ -20,8 +20,8 @@ provenance and archive digests are in [`schemas/NOTICE`](schemas/NOTICE).
 | Version | Documents |
 |---|---|
 | 1.6 | `ocpp-1.6 edition 2`, `ocpp-j-1.6-specification`, both errata sheets, OCPP 1.6 Security Whitepaper **edition 4** (2026-02-05) |
-| 2.0.1 | **Edition 4** (2025-12-03): Part 0, Part 1, Part 2 specification + appendices v1.5, Part 4 OCPP-J, Part 5, Part 6; errata 2026-09 |
-| 2.1 | **Edition 2** (2025-12-03): Part 0, Part 1, Part 2 specification + appendices v2.1, Part 4 OCPP-J, Part 5, Part 6; errata 2026-09 |
+| 2.0.1 | **Edition 4** (2025-12-03): Part 0, Part 1, Part 2 specification + appendices v1.5, Part 4 OCPP-J, Part 5, Part 6; errata 2026-11 |
+| 2.1 | **Edition 2** (2025-12-03): Part 0, Part 1, Part 2 specification + appendices v2.1, Part 4 OCPP-J, Part 5, Part 6; errata 2026-11 |
 
 The documents themselves are **not** redistributed — they are OCA-licensed. The JSON schemas
 are, unmodified; see [`schemas/NOTICE`](schemas/NOTICE).

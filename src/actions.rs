@@ -85,8 +85,7 @@ pub fn is_transaction_related(version: Version, action: &str) -> bool {
 /// from a station that is still `Pending` must be answered with `SecurityError`, so the
 /// engine has to know which follow-up calls it asked for.
 #[must_use]
-pub fn solicited_by(version: Version, requested: &str) -> &'static [&'static str] {
-    let _ = version;
+pub fn solicited_by(requested: &str) -> &'static [&'static str] {
     match requested {
         "GetBaseReport" | "GetReport" => &["NotifyReport"],
         "GetMonitoringReport" => &["NotifyMonitoringReport"],

@@ -1,12 +1,12 @@
 +++
 title = "Security"
-description = "Security profiles 0 (1.6) to 3, version-correct Basic authentication, TLS 1.2+ with rustls, 401-versus-404 handshake outcomes, and JWS signed messages per OCPP Part 4 chapter 7."
+description = "OCPP security profiles 0 to 3 in Rust: Basic authentication, TLS with rustls, P-384 certificates per OCA-SecAdv-2026-001, certificate renewal over OCPP, and JWS signed messages."
 weight = 110
 +++
 
 ## The profiles
 
-OCPP defines three (2.x Part 2 §A 1.3 Table 12; 1.6 Security Whitepaper ed. 2), and plain
+OCPP defines three (2.x Part 2 §A 1.3 Table 12; 1.6 Security Whitepaper ed. 4), and plain
 OCPP-J 1.6 — without the Security Whitepaper — has a fourth with no authentication at all:
 
 | Profile | Transport | Station authenticates with | CSMS authenticates with |
@@ -46,8 +46,7 @@ let profile3 = Station::builder()
 ```
 
 The builder refuses contradictions: a TLS profile with a `ws://` URL, profile 1 or 2 without a
-password, a TLS profile without a TLS configuration. Getting a security profile wrong should be
-a build error, not a production incident.
+password, a TLS profile without a TLS configuration.
 
 `ClientTls` refuses a CSMS certificate whose name is a wildcard (`*.example.com`), after the
 ordinary chain and host-name checks pass: "OCPP-compliant behavior is that a Charging Station
@@ -55,13 +54,21 @@ rejects a connection from a CSMS that presents a wildcard certificate" (2.x
 `AllowCSMSTLSWildcards`, 1.6 `AllowCentralSystemTLSWildcards`). Where that variable is `true`,
 `ClientTls::builder().allow_wildcard_server_certificates()` says so.
 
-Profile 0 exists because a great many 1.6 fleets and back ends run without the Security
-Whitepaper. Any peer that knows a station's identity can be that station, so it is never a
-default: a station reaches it only as `SecurityProfile::Unsecured`, and the builder refuses it
+Profile 0 is for 1.6 fleets that run without the Security Whitepaper. Any peer that knows a
+station's identity can be that station, so it is never a default: a station reaches it only as `SecurityProfile::Unsecured`, and the builder refuses it
 when the station offers any 2.x version — "the Charging Station SHALL authenticate itself to
 the CSMS using HTTP Basic authentication" (A00.FR.202) is the 2.x floor. A CSMS reports a plain
 connection that sent no credentials as profile 0 in `Auth::profile`, so an authenticator can
 refuse it in one comparison.
+
+### No way back down
+
+Once a station has connected with a higher security profile, it removes its configuration slots
+with a lower one (A05.FR.06) and says so with `Event::NetworkProfilesRemoved`. Otherwise anyone
+able to block TLS could push it to a plaintext slot and read its password there. Remove the
+slots from the stored `NetworkConfigurationPriority` too, or a restart brings them back.
+`NetworkProfiles::allow_security_downgrade(true)` is `AllowSecurityProfileDowngrade`: it keeps
+profile 2 slots on a profile 3 station, never profile 1.
 
 ## Passwords
 
@@ -139,9 +146,7 @@ A00.FR.204 says the Basic username is the Charging Station identity from the URL
 A00.FR.207 makes validating it the CSMS's job. A mismatch is refused with **401** before your
 `Authenticator` is consulted.
 
-Not left to the application: the natural way to write an authenticator is to look the password
-up by the username HTTP Basic handed you, while the session is filed under the identity from
-the *path*. A peer could then connect as `/ocpp/CS-VICTIM` with
+Without the check, a peer could connect as `/ocpp/CS-VICTIM` with
 `Authorization: Basic CS-ATTACKER:…`, authenticate as itself, and be filed as the victim.
 
 ## TLS
@@ -162,6 +167,86 @@ For profile 3 the CSMS receives the verified end-entity certificate as
 without that check, any certificate your roots trust could impersonate any station. That one
 *is* your `Authenticator`'s job: only you know how your certificates carry an identity.
 
+### Which curve to choose
+
+**P-384, for every new CA, CSMS certificate and station certificate.** On 2026-12-18 the Open
+Charge Alliance recommended, as a precaution, moving off P-256 (OCA-SecAdv-2026-001): to
+`secp384r1` for the key exchange and `ecdsa_secp384r1_sha384` for signatures, with RSA of 3072
+bits or more as an interim alternative.
+
+| | What to do |
+|---|---|
+| New fleet | issue P-384 certificates and call `p384_only()` on both sides |
+| Fleet with P-256 certificates | keep the default, which accepts both curves; issue P-384 on [renewal](#renewing-certificates-while-connected); call `p384_only()` once the last P-256 certificate is gone |
+| Key exchange, meanwhile | nothing: the default is the hybrid `X25519MLKEM768`, not a classical curve on its own |
+
+```rust,no_run
+use ocpp_kit::transport::{ClientTls, ServerTls};
+
+# fn build() -> Result<(), Box<dyn std::error::Error>> {
+let station = ClientTls::builder()
+    .root_file("csms-root.pem")?
+    .client_certificate("station-chain.pem", "station-key.pem")?
+    .p384_only()
+    .build()?;
+
+let csms = ServerTls::builder()
+    .certificate("csms-chain.pem", "csms-key.pem")?
+    .client_roots("station-roots.pem")?
+    .p384_only()
+    .build()?;
+# let _ = (station, csms);
+# Ok(()) }
+```
+
+`p384_only()` uses P-384 for the key exchange (`SECP384R1MLKEM1024`, then `secp384r1`), the
+handshake signature and every certificate in the chain, on TLS 1.2 and 1.3. A peer that offers
+less fails the handshake, and a private key on another curve fails `build()`.
+`cargo test --features full --test p384` runs profiles 2 and 3 this way.
+
+[Signed messages](#signed-messages) are separate: Part 4 §7.3 permits ES256, RS256 and RS384 and
+no P-384 algorithm, so `ocpp_kit::rpc::signed` has none. To avoid P-256 there, implement
+`Signer` with RS384.
+
+### Renewing certificates while connected
+
+`ClientTls::renew` switches a running station to a new certificate, new CSMS roots, or both. In
+the handler of `CertificateSigned`:
+
+```rust,no_run
+use ocpp_kit::transport::ClientTls;
+
+/// An error means: answer `Rejected`.
+fn on_certificate_signed(
+    tls: &ClientTls,      // a clone of the one the station was built with
+    chain: &[u8],         // `certificateChain`
+    key: &[u8],           // the private key the CSR was signed with
+    cso_root: &[u8],
+    csms_root: &[u8],
+) -> Result<(), ocpp_kit::transport::TlsError> {
+    tls.verify_station_certificate(chain, cso_root)?;
+    let next = ClientTls::builder()
+        .root_pem(csms_root)?
+        .client_certificate_pem(chain, key)?
+        .p384_only()
+        .build()?;
+    tls.renew(&next);     // and answer `Accepted`
+    Ok(())
+}
+```
+
+The station answers, reconnects with the new certificate, and keeps its queue and registration
+(A02.FR.08). If no network profile accepts the new one, it goes back to the old and alternates
+until one connects (A02.FR.28). `Event::CertificateRenewed` or `Event::RenewalDiscarded` says
+which: keep the old certificate on disk until then.
+
+You decide when to renew: 30 days before expiry (A03.FR.02), or
+`SecurityCtrlr.CertRenewalLeadTime` where the station has it. Generating the key and the CSR is
+yours too, usually inside the secure element.
+
+A CSMS replaces its own certificate or its client roots with `ServerTls::renew`. New connections
+use it; open sessions stay.
+
 ### The `TLS_RSA_*` suites of A00.FR.318
 
 `rustls` has no RSA key exchange (no forward secrecy), so no `ServerTls`, including one built
@@ -172,11 +257,11 @@ connect. Use an ECDSA certificate: both `TLS_ECDHE_ECDSA_*` suites of A00.FR.318
 
 ### Profile 2 and 3 on one listener
 
-| Constructor | Client certificate | `Auth::profile` |
+| `ServerTls::builder().certificate(…)` | Client certificate | `Auth::profile` |
 |---|---|---|
-| `ServerTls::new(chain, key)` | never asked for | 2 |
-| `ServerTls::with_client_auth(chain, key, roots)` | required | 3 |
-| `ServerTls::with_optional_client_auth(chain, key, roots)` | verified if presented | 3 with one, 2 without |
+| alone, or `ServerTls::new(chain, key)` | never asked for | 2 |
+| `.client_roots(roots)` | required | 3 |
+| `.client_roots(roots).allow_missing_client_certificate()` | verified if presented | 3 with one, 2 without |
 
 A presented certificate must still verify (A00.FR.407); only its absence is tolerated. A station
 has one profile (A00.FR.001), so on a mixed listener a profile-3 station connecting without its
@@ -188,7 +273,13 @@ use ocpp_kit::transport::{Auth, AuthOutcome, Csms, SecurityProfile, ServerTls};
 # fn build() -> Result<(), Box<dyn std::error::Error>> {
 let csms = Csms::builder()
     .bind("0.0.0.0:443".parse()?)
-    .tls(ServerTls::with_optional_client_auth("csms-chain.pem", "csms-key.pem", "station-roots.pem")?)
+    .tls(
+        ServerTls::builder()
+            .certificate("csms-chain.pem", "csms-key.pem")?
+            .client_roots("station-roots.pem")?
+            .allow_missing_client_certificate()
+            .build()?,
+    )
     .authenticate(|auth: Auth| async move {
         let Some(provisioned) = provisioned_profile(auth.identity.as_str()).await else {
             return AuthOutcome::Unknown;
@@ -212,7 +303,7 @@ Where an option is unsafe *and* leaves no evidence of itself, reaching it takes 
 |---|---|---|
 | Signature verification | accept an unsigned frame | `SignaturePolicy::Optional`, named at the call site |
 | CSMS authentication | accept every station | `authenticate(AcceptEveryStation)`, or `build()` fails |
-| Client certificates | let a station without one through | `ServerTls::with_optional_client_auth`, which documents the A00.FR.002 check it hands you |
+| Client certificates | let a station without one through | `allow_missing_client_certificate()`, which documents the A00.FR.002 check it hands you |
 
 A CSMS that authenticates nobody looks, in its own logs, exactly like one that authenticates
 everybody successfully — so `Csms::builder().bind(addr).build()` is an error, not a permissive
@@ -311,8 +402,9 @@ adds a software implementation for the common case.
 
 * It does not implement ISO 15118 (EXI, SDP, the TLS session between the EV and the EVSE). It
   carries 15118's messages opaquely, as the specification does.
-* It does not manage a certificate store. `InstallCertificate`, `GetInstalledCertificateIds`
-  and `DeleteCertificate` are typed and dispatched; deciding what to trust is your policy.
+* It does not generate keys or CSRs, and does not manage a certificate store.
+  `InstallCertificate`, `GetInstalledCertificateIds` and `DeleteCertificate` are typed and
+  dispatched; deciding what to trust is your policy.
 
 ## Reporting a vulnerability
 

@@ -197,6 +197,12 @@ impl Gen {
         Decimal::new(mantissa, scale)
     }
 
+    /// A whole number of `step`s.
+    pub fn multiple_of(&mut self, step: Decimal) -> Decimal {
+        step.checked_mul(Decimal::from(self.int(None, None)))
+            .unwrap_or(step)
+    }
+
     /// A string of `min..=max` characters (`max` capped at [`MAX_FREE_STRING`] only when the
     /// schema gives none), including escapes and multi-byte characters.
     pub fn string(&mut self, min: Option<u32>, max: Option<u32>) -> String {

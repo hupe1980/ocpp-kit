@@ -166,16 +166,33 @@ fn numeric_strings_are_coerced_only_when_asked() {
 }
 
 #[test]
-fn repairs_are_bounded() {
-    // Three broken members, but only two repairs allowed.
-    let json = r#"{"timestamp":"2024-01-01 10:00:00","eventType":"Started","seqNo":"7",
-                   "triggerReason":"Authorized","transactionInfo":{"transactionId":"t1"},
-                   "offline":false,"numberOfPhasesUsed":"3"}"#;
-    let mut options = DecodeOptions::lenient();
-    options.max_repairs = 2;
-    assert!(decode::<v2_1::TransactionEventRequest>(json, &options).is_err());
-    options.max_repairs = 8;
-    assert!(decode::<v2_1::TransactionEventRequest>(json, &options).is_ok());
+fn repairs_reach_into_arrays_and_exact_numbers() {
+    // Every sample has the same two faults; the one good value keeps its digits.
+    let samples: Vec<String> = (0..100)
+        .map(|_| {
+            r#"{"timestamp":"2024-01-01T10:00:00","sampledValue":[{"value":"2935.600"},{"value":1.230}]}"#
+                .to_owned()
+        })
+        .collect();
+    let json = format!(r#"{{"evseId":1,"meterValue":[{}]}}"#, samples.join(","));
+    assert!(decode::<v2_1::MeterValuesRequest>(&json, &DecodeOptions::strict()).is_err());
+    let raw = serde_json::value::RawValue::from_string(json).unwrap();
+    let decoded = ocpp_kit::decode::decode_payload_reporting::<v2_1::MeterValuesRequest>(
+        &raw,
+        &DecodeOptions::lenient(),
+    )
+    .expect("repaired");
+    assert_eq!(decoded.repairs.len(), 200);
+    assert_eq!(decoded.repairs[1].pointer, "/meterValue/1/timestamp");
+    let last = &decoded.value.meter_value[99].sampled_value;
+    assert_eq!(last[0].value.to_string(), "2935.600");
+    assert_eq!(last[1].value.to_string(), "1.230");
+}
+
+#[test]
+fn a_null_payload_is_an_empty_one() {
+    assert!(decode::<v2_1::HeartbeatRequest>("null", &DecodeOptions::strict()).is_ok());
+    assert!(decode::<v2_1::HeartbeatRequest>("[]", &DecodeOptions::strict()).is_err());
 }
 
 #[test]

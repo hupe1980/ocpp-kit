@@ -10,7 +10,9 @@ use super::ev::{Command, Ev, EvError, EvState, Power, Reading};
 use crate::decode;
 use crate::engine::IncomingRequest;
 use crate::rpc::CallError;
-use crate::smart_charging::{ProfileStore, Purpose, RateUnit, Supply};
+use crate::smart_charging::{
+    ActiveTransaction, ClearCriteria, Profile, ProfileStore, Purpose, RateUnit, Supply,
+};
 use crate::types::{DateTime, Decimal};
 use crate::version::Version;
 
@@ -49,7 +51,8 @@ struct Tx {
 #[derive(Clone, Debug)]
 struct V2xProfile {
     profile: crate::v2_1::ChargingProfile,
-    evse_id: u32,
+    /// The same profile as a plain ceiling: what the rules for setting and clearing look at.
+    outline: Profile,
     /// Installation, or the last `UpdateDynamicSchedule`: where a `Dynamic` profile's fallback
     /// time runs from (K28.FR.13).
     refreshed: DateTime,
@@ -146,7 +149,7 @@ impl Wallbox {
             since_sample: Duration::ZERO,
             supply: Supply::default(),
             max_current: Decimal::from(32),
-            profiles: ProfileStore::new(),
+            profiles: ProfileStore::new(version),
             #[cfg(feature = "v2_1")]
             v2x: Vec::new(),
             ev: None,
@@ -447,7 +450,7 @@ impl Wallbox {
             .tx
             .as_ref()
             // Before a 1.6 CSMS assigns the id, a TxDefaultProfile still applies; no TxProfile can.
-            .map(|tx| (tx.id.as_deref().unwrap_or(""), tx.start));
+            .map(|tx| ActiveTransaction::new(tx.id.as_deref().unwrap_or(""), tx.start));
         let composite =
             self.profiles
                 .composite(self.evse_id, self.now, 1, RateUnit::A, transaction);
@@ -483,7 +486,7 @@ impl Wallbox {
         let leading = self
             .v2x
             .iter()
-            .filter(|p| p.evse_id == 0 || p.evse_id == self.evse_id)
+            .filter(|p| p.outline.evse_id == 0 || p.outline.evse_id == self.evse_id)
             .filter(|p| match p.profile.charging_profile_purpose {
                 ChargingProfilePurpose::TxProfile => {
                     p.profile.transaction_id.is_none()
@@ -747,49 +750,45 @@ impl Wallbox {
         self.out.push(outgoing);
     }
 
-    /// Installs a ceiling profile, replacing any profile with its id, V2X or not.
-    fn install(&mut self, profile: crate::smart_charging::Profile) {
+    /// Applies a ceiling profile from the CSMS, or says with a `reasonCode` why not.
+    fn set(&mut self, profile: Profile) -> Result<(), &'static str> {
+        self.check(&profile)?;
         #[cfg(feature = "v2_1")]
-        self.v2x.retain(|p| p.profile.id != profile.id);
-        self.profiles.install(profile);
+        let id = profile.id;
+        let running = self.tx.as_ref().and_then(|tx| tx.id.as_deref());
+        self.profiles
+            .set(profile, running)
+            .map_err(crate::smart_charging::SetRefusal::reason_code)?;
+        #[cfg(feature = "v2_1")]
+        self.v2x.retain(|p| p.profile.id != id);
+        Ok(())
     }
 
-    /// Whether a profile of `purpose` (with `transaction`) may be installed now.
-    fn accepts(&self, purpose: Purpose, transaction: Option<&str>, evse_id: u32) -> bool {
-        if !purpose.settable_by_csms() || (evse_id != 0 && evse_id != self.evse_id) {
-            return false;
+    /// Whether `profile` may be set beside everything installed, ceilings and V2X alike.
+    fn check(&self, profile: &Profile) -> Result<(), &'static str> {
+        if profile.evse_id != 0 && profile.evse_id != self.evse_id {
+            return Err("UnknownEvse");
         }
-        if purpose == Purpose::TxProfile {
-            // K01.FR.09 / 1.6 §3.13.4: a TxProfile belongs to a running transaction.
-            let running = self.transaction_id();
-            return evse_id != 0
-                && running.is_some()
-                && transaction.is_none_or(|id| Some(id) == running);
+        let mut all = self.profiles.clone();
+        #[cfg(feature = "v2_1")]
+        for v2x in &self.v2x {
+            all.install(v2x.outline.clone());
         }
-        true
+        all.set(profile.clone(), self.transaction_id())
+            .map_err(crate::smart_charging::SetRefusal::reason_code)
     }
 
-    fn clear(
-        &mut self,
-        id: Option<i32>,
-        evse_id: Option<u32>,
-        purpose: Option<Purpose>,
-        stack_level: Option<i32>,
-    ) -> bool {
-        let mut cleared = self.profiles.clear(id, evse_id, purpose, stack_level);
+    fn clear(&mut self, criteria: &ClearCriteria) -> bool {
+        let mut cleared = self.profiles.clear(criteria);
         #[cfg(feature = "v2_1")]
         {
-            let before = self.v2x.len();
-            self.v2x.retain(|p| {
-                let matches = id.is_none_or(|id| p.profile.id == id)
-                    && evse_id.is_none_or(|evse| p.evse_id == evse)
-                    && purpose.is_none_or(|purpose| {
-                        purpose_from(p.profile.charging_profile_purpose.as_str()) == Some(purpose)
-                    })
-                    && stack_level.is_none_or(|level| p.profile.stack_level == level);
-                !matches
-            });
-            cleared += before - self.v2x.len();
+            let mut left = ProfileStore::new(self.version);
+            for v2x in &self.v2x {
+                left.install(v2x.outline.clone());
+            }
+            cleared += left.clear(criteria);
+            self.v2x
+                .retain(|p| left.profiles().iter().any(|q| q.id == p.profile.id));
         }
         cleared > 0
     }
@@ -856,6 +855,28 @@ fn purpose_from(text: &str) -> Option<Purpose> {
     })
 }
 
+/// The criteria of a `ClearChargingProfile`, or `None` when one of them names something no
+/// profile has: dropping it would clear more than was asked for.
+fn criteria(
+    id: Option<i32>,
+    evse_id: Option<i32>,
+    purpose: Option<&str>,
+    stack_level: Option<i32>,
+) -> Option<ClearCriteria> {
+    Some(ClearCriteria {
+        id,
+        evse_id: match evse_id {
+            Some(evse) => Some(u32::try_from(evse).ok()?),
+            None => None,
+        },
+        purpose: match purpose {
+            Some(text) => Some(purpose_from(text)?),
+            None => None,
+        },
+        stack_level,
+    })
+}
+
 /// The AC transfer mode for a phase count.
 fn ac_mode(phases: u8) -> &'static str {
     match phases {
@@ -879,10 +900,9 @@ fn int(value: Decimal) -> i32 {
 #[cfg(feature = "v1_6")]
 mod v16 {
     use super::{
-        CallError, Decimal, ID_TAG, Outgoing, Sample, String, ToString, Vec, Wallbox, decode, int,
-        json, purpose_from,
+        CallError, Decimal, ID_TAG, Outgoing, Profile, Sample, String, ToString, Vec, Wallbox,
+        criteria, decode, int, json,
     };
-    use crate::smart_charging::Profile;
     use crate::v1_6 as w;
 
     pub(super) fn handle(
@@ -899,50 +919,30 @@ mod v16 {
 
     fn set(wb: &mut Wallbox, payload: &str) -> Result<String, CallError> {
         let request: w::SetChargingProfileRequest = decode::from_str(payload)?;
-        let status = match (
-            u32::try_from(request.connector_id).ok(),
-            purpose_from(
-                request
-                    .cs_charging_profiles
-                    .charging_profile_purpose
-                    .as_str(),
-            ),
-        ) {
-            (Some(connector), Some(purpose))
-                if wb.accepts(
-                    purpose,
-                    request
-                        .cs_charging_profiles
-                        .transaction_id
-                        .map(|id| id.to_string())
-                        .as_deref(),
-                    connector,
-                ) =>
-            {
-                match Profile::from_v1_6(&request.cs_charging_profiles, connector) {
-                    Ok(profile) => {
-                        wb.install(profile);
-                        w::ChargingProfileStatus::Accepted
-                    }
-                    Err(_) => w::ChargingProfileStatus::Rejected,
-                }
-            }
-            _ => w::ChargingProfileStatus::Rejected,
+        let accepted = u32::try_from(request.connector_id)
+            .ok()
+            .and_then(|connector| Profile::from_v1_6(&request.cs_charging_profiles, connector).ok())
+            .is_some_and(|profile| wb.set(profile).is_ok());
+        let status = if accepted {
+            w::ChargingProfileStatus::Accepted
+        } else {
+            w::ChargingProfileStatus::Rejected
         };
         json(&w::SetChargingProfileResponse::new(status))
     }
 
     fn clear(wb: &mut Wallbox, payload: &str) -> Result<String, CallError> {
         let request: w::ClearChargingProfileRequest = decode::from_str(payload)?;
-        let cleared = wb.clear(
+        let cleared = criteria(
             request.id,
-            request.connector_id.and_then(|c| u32::try_from(c).ok()),
+            request.connector_id,
             request
                 .charging_profile_purpose
                 .as_ref()
-                .and_then(|p| purpose_from(p.as_str())),
+                .map(w::ChargingProfilePurpose::as_str),
             request.stack_level,
-        );
+        )
+        .is_some_and(|criteria| wb.clear(&criteria));
         json(&w::ClearChargingProfileResponse::new(if cleared {
             w::ClearChargingProfileStatus::Accepted
         } else {
@@ -1070,10 +1070,9 @@ macro_rules! wallbox_2x {
     ($module:ident, $version:ident, $v2x:path) => {
         mod $module {
             use super::{
-                CallError, FromWire, Outgoing, Sample, String, TxEventIn, Wallbox, decode, json,
-                purpose_from,
+                CallError, FromWire, Outgoing, Profile, Sample, String, TxEventIn, Wallbox,
+                criteria, decode, json,
             };
-            use crate::smart_charging::Profile;
             use crate::$version as w;
 
             pub(super) fn status(wb: &mut Wallbox, status: &str) {
@@ -1128,41 +1127,32 @@ macro_rules! wallbox_2x {
             pub(super) fn set(wb: &mut Wallbox, payload: &str) -> Result<String, CallError> {
                 let request: w::SetChargingProfileRequest = decode::from_str(payload)?;
                 let profile = &request.charging_profile;
-                let accepted = u32::try_from(request.evse_id).ok().is_some_and(|evse| {
-                    purpose_from(profile.charging_profile_purpose.as_str()).is_some_and(|purpose| {
-                        wb.accepts(purpose, profile.transaction_id.as_deref(), evse)
-                    }) && install(wb, profile, evse)
+                let outcome = u32::try_from(request.evse_id)
+                    .map_err(|_| "UnknownEvse")
+                    .and_then(|evse| match Profile::from_wire(profile, evse) {
+                        Ok(domain) => wb.set(domain),
+                        Err(_) => $v2x(wb, profile, evse),
+                    });
+                let mut response = w::SetChargingProfileResponse::new(match outcome {
+                    Ok(()) => w::ChargingProfileStatus::Accepted,
+                    Err(_) => w::ChargingProfileStatus::Rejected,
                 });
-                json(&w::SetChargingProfileResponse::new(if accepted {
-                    w::ChargingProfileStatus::Accepted
-                } else {
-                    w::ChargingProfileStatus::Rejected
-                }))
-            }
-
-            fn install(wb: &mut Wallbox, profile: &w::ChargingProfile, evse: u32) -> bool {
-                match Profile::from_wire(profile, evse) {
-                    Ok(domain) => {
-                        wb.install(domain);
-                        true
-                    }
-                    Err(_) => $v2x(wb, profile, evse),
-                }
+                response.status_info = outcome.err().map(w::StatusInfo::new);
+                json(&response)
             }
 
             pub(super) fn clear(wb: &mut Wallbox, payload: &str) -> Result<String, CallError> {
                 let request: w::ClearChargingProfileRequest = decode::from_str(payload)?;
-                let criteria = request.charging_profile_criteria.as_ref();
-                let cleared = wb.clear(
+                let asked = request.charging_profile_criteria.as_ref();
+                let cleared = criteria(
                     request.charging_profile_id,
-                    criteria
-                        .and_then(|c| c.evse_id)
-                        .and_then(|e| u32::try_from(e).ok()),
-                    criteria
+                    asked.and_then(|c| c.evse_id),
+                    asked
                         .and_then(|c| c.charging_profile_purpose.as_ref())
-                        .and_then(|p| purpose_from(p.as_str())),
-                    criteria.and_then(|c| c.stack_level),
-                );
+                        .map(w::ChargingProfilePurpose::as_str),
+                    asked.and_then(|c| c.stack_level),
+                )
+                .is_some_and(|criteria| wb.clear(&criteria));
                 json(&w::ClearChargingProfileResponse::new(if cleared {
                     w::ClearChargingProfileStatus::Accepted
                 } else {
@@ -1175,14 +1165,11 @@ macro_rules! wallbox_2x {
 
 /// `Profile::from_v2_0_1` / `from_v2_1` under one name for the macro.
 trait FromWire<P> {
-    fn from_wire(
-        wire: &P,
-        evse: u32,
-    ) -> Result<crate::smart_charging::Profile, crate::smart_charging::ConversionError>;
+    fn from_wire(wire: &P, evse: u32) -> Result<Profile, crate::smart_charging::ConversionError>;
 }
 
 #[cfg(feature = "v2_0_1")]
-impl FromWire<crate::v2_0_1::ChargingProfile> for crate::smart_charging::Profile {
+impl FromWire<crate::v2_0_1::ChargingProfile> for Profile {
     fn from_wire(
         wire: &crate::v2_0_1::ChargingProfile,
         evse: u32,
@@ -1192,7 +1179,7 @@ impl FromWire<crate::v2_0_1::ChargingProfile> for crate::smart_charging::Profile
 }
 
 #[cfg(feature = "v2_1")]
-impl FromWire<crate::v2_1::ChargingProfile> for crate::smart_charging::Profile {
+impl FromWire<crate::v2_1::ChargingProfile> for Profile {
     fn from_wire(
         wire: &crate::v2_1::ChargingProfile,
         evse: u32,
@@ -1246,15 +1233,19 @@ mod v201 {
 }
 
 #[cfg(feature = "v2_0_1")]
-fn install_v2x_201(_: &mut Wallbox, _: &crate::v2_0_1::ChargingProfile, _: u32) -> bool {
-    false
+fn install_v2x_201(
+    _: &mut Wallbox,
+    _: &crate::v2_0_1::ChargingProfile,
+    _: u32,
+) -> Result<(), &'static str> {
+    Err("InvalidProfile")
 }
 
 #[cfg(feature = "v2_1")]
 mod v21 {
     use super::v21_common::{clear, set};
     pub(super) use super::v21_common::{status, tx_event};
-    use super::{CallError, Decimal, Outgoing, String, V2xProfile, Wallbox, decode, json};
+    use super::{CallError, Decimal, Outgoing, Profile, String, V2xProfile, Wallbox, decode, json};
     use crate::v2_1 as w;
 
     pub(super) fn handle(
@@ -1271,7 +1262,11 @@ mod v21 {
     }
 
     /// A profile `Profile::from_v2_1` refused because it carries V2X periods or is `Dynamic`.
-    pub(super) fn install(wb: &mut Wallbox, profile: &w::ChargingProfile, evse: u32) -> bool {
+    pub(super) fn install(
+        wb: &mut Wallbox,
+        profile: &w::ChargingProfile,
+        evse: u32,
+    ) -> Result<(), &'static str> {
         let v2x = profile.charging_profile_kind == w::ChargingProfileKind::Dynamic
             || profile
                 .charging_schedule
@@ -1284,17 +1279,44 @@ mod v21 {
                         || p.setpoint.is_some()
                         || p.discharge_limit.is_some()
                 });
-        if !v2x || profile.charging_profile_kind == w::ChargingProfileKind::Recurring {
-            return false;
+        if !v2x {
+            return Err("InvalidProfile");
         }
-        wb.profiles.clear(Some(profile.id), None, None, None);
+        if profile.charging_profile_kind == w::ChargingProfileKind::Recurring {
+            return Err("UnsupportedKind");
+        }
+        if !matches!(
+            profile.charging_profile_purpose,
+            w::ChargingProfilePurpose::TxProfile | w::ChargingProfilePurpose::TxDefaultProfile
+        ) {
+            return Err("UnsupportedPurpose");
+        }
+        let outline = outline(profile, evse)?;
+        wb.check(&outline)?;
+        wb.profiles.remove(profile.id);
         wb.v2x.retain(|p| p.profile.id != profile.id);
         wb.v2x.push(V2xProfile {
             profile: profile.clone(),
-            evse_id: evse,
+            outline,
             refreshed: wb.now,
         });
-        true
+        Ok(())
+    }
+
+    /// `profile` with every period a plain ceiling.
+    fn outline(profile: &w::ChargingProfile, evse: u32) -> Result<Profile, &'static str> {
+        let mut plain = profile.clone();
+        if plain.charging_profile_kind == w::ChargingProfileKind::Dynamic {
+            plain.charging_profile_kind = w::ChargingProfileKind::Relative;
+        }
+        for schedule in &mut plain.charging_schedule {
+            for period in &mut schedule.charging_schedule_period {
+                let limit = period.limit.unwrap_or(Decimal::ZERO);
+                *period = w::ChargingSchedulePeriod::new(period.start_period);
+                period.limit = Some(limit);
+            }
+        }
+        Profile::from_v2_1(&plain, evse).map_err(|_| "InvalidSchedule")
     }
 
     fn update(wb: &mut Wallbox, payload: &str) -> Result<String, CallError> {

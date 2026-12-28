@@ -39,9 +39,8 @@ into the `value` **string** of a `SampledValue` whose `format` is `SignedData`:
  "context": "Transaction.End", "measurand": "Energy.Active.Import.Register"}
 ```
 
-A string holding JSON holding Base64 holding the record. A CSMS reading `value` as a
-measurement — which is what the field is for everywhere else — finds a JSON document where it
-expected kilowatt-hours. `SampledValue::signed_meter_value` reads it:
+A CSMS reading `value` as a measurement finds a JSON document where it expected kilowatt-hours.
+`SampledValue::signed_meter_value` reads it:
 
 ```rust
 use ocpp_kit::v1_6;

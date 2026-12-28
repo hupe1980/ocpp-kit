@@ -25,7 +25,7 @@
 //! discharge.
 //!
 //! [`check`] refuses a `SetDERControlRequest` the station must reject (R04.FR.13, 15, 17 and
-//! 50–56), before it is sent. The settings themselves stay the generated types — they *are* the
+//! 50–57), before it is sent. The settings themselves stay the generated types — they *are* the
 //! setting, field for field, with exact decimals.
 //!
 //! # What is not here
@@ -714,7 +714,7 @@ pub enum DerRule {
     DefaultOnly,
     /// Not exactly one control field, or not the one the type maps to (R04.FR.17).
     FieldMismatch,
-    /// A curve with a `yUnit` its type does not allow (R04.FR.50–56).
+    /// A curve with a `yUnit` its type does not allow (R04.FR.50–57).
     WrongYUnit {
         /// The control type whose curve it is.
         kind: DERControl,
@@ -768,22 +768,22 @@ impl fmt::Display for DerRule {
 #[cfg(feature = "std")]
 impl std::error::Error for DerRule {}
 
-/// The `yUnit`s a curve of `kind` may use, and the requirement that says so (R04.FR.50–56).
+/// The `yUnit`s a curve of `kind` may use, and the requirement that says so (R04.FR.50–57).
 fn y_unit_rule(kind: &DERControl) -> Option<(&'static str, &'static [DERUnit])> {
     const POWER: &[DERUnit] = &[DERUnit::PctMaxW, DERUnit::PctWAvail];
     const VAR: &[DERUnit] = &[DERUnit::PctMaxVar, DERUnit::PctVarAvail];
     const NONE: &[DERUnit] = &[DERUnit::NotApplicable];
     Some(match kind {
         DERControl::FreqWatt => ("R04.FR.50", POWER),
-        DERControl::HFMustTrip
-        | DERControl::HFMayTrip
-        | DERControl::HVMustTrip
+        DERControl::HFMustTrip | DERControl::HFMayTrip | DERControl::LFMustTrip => {
+            ("R04.FR.51", NONE)
+        }
+        DERControl::HVMustTrip
         | DERControl::HVMomCess
         | DERControl::HVMayTrip
-        | DERControl::LFMustTrip
         | DERControl::LVMustTrip
         | DERControl::LVMomCess
-        | DERControl::LVMayTrip => ("R04.FR.51", NONE),
+        | DERControl::LVMayTrip => ("R04.FR.57", NONE),
         DERControl::VoltVar => ("R04.FR.52", VAR),
         DERControl::VoltWatt => ("R04.FR.53", POWER),
         DERControl::WattPF => ("R04.FR.54", NONE),
@@ -795,7 +795,7 @@ fn y_unit_rule(kind: &DERControl) -> Option<(&'static str, &'static [DERUnit])> 
 
 /// Refuses a `SetDERControlRequest` that the station must reject: a default with a schedule
 /// (R04.FR.13), a scheduled `EnterService`/`Gradients` (R04.FR.15), a field that does not match
-/// `controlType` (R04.FR.17), a curve unit the type does not allow (R04.FR.50–56).
+/// `controlType` (R04.FR.17), a curve unit the type does not allow (R04.FR.50–57).
 ///
 /// # Errors
 ///
@@ -1259,6 +1259,13 @@ mod tests {
         );
         let error = check(&wrong_unit).unwrap_err();
         assert_eq!(error.requirement(), "R04.FR.53");
+        for (kind, rule) in [("LFMustTrip", "R04.FR.51"), ("LVMustTrip", "R04.FR.57")] {
+            let trip = set_request(&format!(
+                r#"{{"isDefault":true,"controlId":"a","controlType":"{kind}","curve":{{"priority":0,
+                    "yUnit":"PctMaxW","curveData":[{{"x":1,"y":2}}]}}}}"#
+            ));
+            assert_eq!(check(&trip).unwrap_err().requirement(), rule);
+        }
         assert!(error.to_string().contains("VoltWatt"));
         let monitoring = set_request(
             r#"{"isDefault":true,"controlId":"a","controlType":"LimitMaxDischarge",

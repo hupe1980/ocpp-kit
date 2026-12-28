@@ -26,12 +26,12 @@ mod tls;
 mod ws;
 
 pub use connection::{
-    BoxFuture, Ctx, DisconnectReason, Ended, Event, Handle, Handler, Keepalive, NotImplemented,
-    SessionContext, SessionState,
+    BoxFuture, Ctx, DisconnectReason, Ended, Event, Events, Handle, Handler, Keepalive,
+    NotImplemented, SessionContext, SessionState,
 };
 pub use csms::{
     AcceptEveryStation, Admission, Auth, AuthOutcome, Authenticator, Csms, CsmsBuilder, CsmsHandle,
-    Refusal, SessionEvent,
+    Refusal, SessionEvent, SessionId,
 };
 pub use local_controller::{
     Direction, LocalController, LocalControllerBuilder, PassThrough, RefuseActions, Relay,
@@ -110,7 +110,7 @@ pub mod ws_fuzz {
     }
 }
 #[cfg(feature = "rustls")]
-pub use tls::{ClientTls, ClientTlsBuilder, ServerTls, TlsError};
+pub use tls::{ClientTls, ClientTlsBuilder, ServerTls, ServerTlsBuilder, TlsError};
 
 use core::fmt;
 
@@ -134,8 +134,15 @@ pub enum TransportError {
     },
     /// A credential does not satisfy the rules of the negotiated version.
     Credential(CredentialError),
-    /// The configuration is incomplete or contradictory.
+    /// The configuration is incomplete or contradictory. Yours to fix; retrying cannot help.
     Configuration(String),
+    /// The peer answered the handshake with something that is not a valid WebSocket upgrade.
+    Handshake(String),
+    /// The peer did not answer in time.
+    Timeout {
+        /// What was being waited for.
+        waiting_for: &'static str,
+    },
     /// The durable message store failed.
     Store(crate::engine::StoreError),
     /// The session ended.
@@ -154,6 +161,10 @@ impl fmt::Display for TransportError {
             }
             TransportError::Credential(error) => write!(f, "{error}"),
             TransportError::Configuration(what) => write!(f, "configuration error: {what}"),
+            TransportError::Handshake(what) => write!(f, "handshake failed: {what}"),
+            TransportError::Timeout { waiting_for } => {
+                write!(f, "timed out waiting for {waiting_for}")
+            }
             TransportError::Store(error) => write!(f, "message store error: {error}"),
             TransportError::Closed => f.write_str("the session is closed"),
         }

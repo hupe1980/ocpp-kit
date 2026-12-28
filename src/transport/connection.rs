@@ -10,6 +10,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -27,7 +28,8 @@ use crate::types::{Identity, MessageId};
 use crate::version::Version;
 
 use super::TransportError;
-use super::ws::{CloseCode, CloseFrame, Message, WebSocket, WsError};
+use super::stream::{Ticker, until};
+use super::ws::{CloseCode, CloseFrame, Message, WebSocket, WsError, finish};
 
 /// A boxed future, so the handler traits stay object-safe without a macro crate.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -85,9 +87,17 @@ pub trait Handler: Send + Sync + 'static {
         ctx: Ctx,
         request: IncomingRequest,
     ) -> BoxFuture<'_, Result<Box<RawValue>, CallError>>;
+}
 
-    /// Observes session lifecycle events. The default does nothing.
-    fn on_event(&self, _ctx: &Ctx, _event: &Event) {}
+/// A handler shared between servers, or between a server and the code around it.
+impl<H: Handler + ?Sized> Handler for Arc<H> {
+    fn on_request(
+        &self,
+        ctx: Ctx,
+        request: IncomingRequest,
+    ) -> BoxFuture<'_, Result<Box<RawValue>, CallError>> {
+        (**self).on_request(ctx, request)
+    }
 }
 
 /// A handler that answers every request with `NotImplemented`.
@@ -149,6 +159,15 @@ pub enum Event {
         /// Where it points.
         url: String,
     },
+    /// The Charging Station connected with a higher security profile than these configuration
+    /// slots have, and will not use them again (A05.FR.06).
+    ///
+    /// Remove them from `NetworkConfigurationPriority` where the station keeps it, so that a
+    /// restart does not bring them back.
+    NetworkProfilesRemoved {
+        /// The configuration slots.
+        configuration_slots: Vec<i32>,
+    },
     /// A Charging Station's attempt to connect failed — sent for every failed attempt, before
     /// [`Reconnecting`](Self::Reconnecting) when the station will try again.
     ///
@@ -171,6 +190,15 @@ pub enum Event {
         /// How long the station will wait.
         delay: Duration,
     },
+    /// A Charging Station connected with the TLS identity given to
+    /// [`ClientTls::renew`](super::ClientTls::renew); the previous one is no longer used.
+    #[cfg(feature = "rustls")]
+    CertificateRenewed,
+    /// A Charging Station could not connect with a renewed TLS identity and is back on the
+    /// previous one. Send the `DiscardedRenewedClientCertificate` security event (A02.FR.29),
+    /// or the CSMS will not know to renew again.
+    #[cfg(feature = "rustls")]
+    RenewalDiscarded,
     /// A payload from the peer decoded only because leniency forgave something.
     ///
     /// Emitted by [`Ctx::decode`] for a request and by [`Handle::call`] for a response; a
@@ -201,11 +229,63 @@ pub struct SessionState {
     pub queued: usize,
 }
 
+/// A subscription to a stream of events, from [`Handle::events`] or
+/// [`CsmsHandle::events`](super::CsmsHandle::events).
+///
+/// It starts at the moment of subscribing. A subscriber that falls too far behind loses the
+/// oldest events and keeps receiving; [`missed`](Self::missed) says how many it lost.
+///
+/// ```no_run
+/// # async fn example(handle: ocpp_kit::transport::Handle) {
+/// let mut events = handle.events();
+/// while let Some(event) = events.recv().await {
+///     println!("{event:?}");
+/// }
+/// # }
+/// ```
+#[derive(Debug)]
+pub struct Events<T> {
+    receiver: broadcast::Receiver<T>,
+    missed: u64,
+}
+
+impl<T: Clone> Events<T> {
+    pub(crate) fn new(receiver: broadcast::Receiver<T>) -> Self {
+        Self {
+            receiver,
+            missed: 0,
+        }
+    }
+
+    /// The next event, or `None` once every handle is gone and everything was delivered.
+    ///
+    /// The stream does not end with the session: [`Handle::closed`] reports that.
+    ///
+    /// Cancel-safe: a dropped future loses no event.
+    pub async fn recv(&mut self) -> Option<T> {
+        loop {
+            match self.receiver.recv().await {
+                Ok(event) => return Some(event),
+                Err(broadcast::error::RecvError::Lagged(count)) => self.missed += count,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    }
+
+    /// How many events were lost so far because this subscriber fell behind.
+    #[must_use]
+    pub fn missed(&self) -> u64 {
+        self.missed
+    }
+}
+
 /// What a completed call hands back: how it ended, and the id it was correlated with.
 pub(crate) type CallAnswer = Result<(Answer, Option<MessageId>), CallFailure>;
 
 pub(crate) enum Command {
     Call {
+        /// Names the call for [`Command::Abandon`].
+        number: u64,
         action: String,
         payload: Box<RawValue>,
         options: CallOptions,
@@ -213,7 +293,13 @@ pub(crate) enum Command {
         /// `CALLRESULTERROR` has to quote.
         reply: oneshot::Sender<CallAnswer>,
     },
+    /// Nobody waits for this call any more.
+    Abandon {
+        number: u64,
+    },
     Respond {
+        /// The connection the request arrived on.
+        connection: u64,
         id: MessageId,
         result: Result<Box<RawValue>, CallError>,
     },
@@ -293,6 +379,8 @@ pub(crate) struct Shared {
     pub session: SessionContext,
     pub decode: DecodeOptions,
     pub commands: mpsc::Sender<Command>,
+    /// Numbers the calls of this session.
+    pub calls: AtomicU64,
     pub events: broadcast::Sender<Event>,
     pub state: watch::Receiver<SessionState>,
     /// Why the session ended: written once, read by every [`Handle`] clone.
@@ -471,8 +559,18 @@ impl Handle {
 
     /// Subscribes to session events.
     #[must_use]
-    pub fn events(&self) -> broadcast::Receiver<Event> {
-        self.shared.events.subscribe()
+    pub fn events(&self) -> Events<Event> {
+        Events::new(self.shared.events.subscribe())
+    }
+
+    /// Waits until the WebSocket is up and says which version was negotiated — or until the
+    /// session has ended, with why.
+    ///
+    /// A station that offers more than one version needs this before its `BootNotification`,
+    /// whose payload differs between OCPP 1.6 and 2.x.
+    pub async fn wait_connected(&self) -> Result<Version, Ended> {
+        self.wait_state(|state| state.connected.then_some(state.version))
+            .await
     }
 
     /// Waits until the session is connected and the boot state machine allows traffic — or
@@ -496,17 +594,19 @@ impl Handle {
     /// # Ok(()) }
     /// ```
     pub async fn wait_ready(&self) -> Result<(), Ended> {
+        self.wait_state(|state| (state.connected && state.boot.allows_traffic()).then_some(()))
+            .await
+    }
+
+    async fn wait_state<T>(&self, wanted: impl Fn(&SessionState) -> Option<T>) -> Result<T, Ended> {
         let mut state = self.shared.state.clone();
         let mut ended = self.shared.ended.subscribe();
         loop {
             if let Some(cause) = ended.borrow_and_update().clone() {
                 return Err(cause);
             }
-            {
-                let now = state.borrow_and_update();
-                if now.connected && now.boot.allows_traffic() {
-                    return Ok(());
-                }
+            if let Some(found) = wanted(&state.borrow_and_update()) {
+                return Ok(found);
             }
             tokio::select! {
                 changed = state.changed() => {
@@ -547,6 +647,13 @@ impl Handle {
     }
 
     /// Sends a typed request and waits for the typed response.
+    ///
+    /// Dropping the future withdraws the call if it has not been sent yet — except a
+    /// transaction message, which is delivered whether or not anyone waits.
+    ///
+    /// While the station is offline a transaction message is queued, and stored, at once; a
+    /// `BootNotification` waits for the connection; anything else fails with
+    /// [`CallFailure::Disconnected`] unless [`CallOptions::queue_when_offline`] says to wait.
     ///
     /// The [`Confirmed`] bound excludes the OCPP 2.1 `SEND`s, which are never answered
     /// (Part 4 §4.2.4); they go through [`send`](Self::send).
@@ -704,7 +811,9 @@ impl Handle {
         options: CallOptions,
     ) -> Result<(Answer, Option<MessageId>), CallFailure> {
         let (reply, answer) = oneshot::channel();
+        let number = self.shared.calls.fetch_add(1, Ordering::Relaxed);
         let command = Command::Call {
+            number,
             action: action.to_owned(),
             payload,
             options,
@@ -713,21 +822,61 @@ impl Handle {
         if self.shared.commands.send(command).await.is_err() {
             return Err(CallFailure::Disconnected);
         }
-        let outcome = answer.await.unwrap_or(Err(CallFailure::Disconnected))?;
-        Ok(outcome)
+        let mut waiting = Waiting {
+            shared: &self.shared,
+            number,
+            answered: false,
+        };
+        let outcome = answer.await.unwrap_or(Err(CallFailure::Disconnected));
+        waiting.answered = true;
+        outcome
     }
 
-    /// Starts a graceful drain and waits for it to finish or time out.
+    /// Starts a graceful drain and waits until the session has ended.
+    ///
+    /// `deadline` bounds the drain, connected or not: a station that is between connections
+    /// keeps trying to deliver its transaction messages until then, and what is left stays in
+    /// its store. A peer that has stopped reading cannot hold this up for more than a second
+    /// beyond it.
     pub async fn shutdown(&self, deadline: Duration) {
-        let _ = self
-            .shared
-            .commands
-            .send(Command::Shutdown { deadline })
-            .await;
-        let mut state = self.shared.state.clone();
-        while state.borrow().connected {
-            if state.changed().await.is_err() {
-                break;
+        let drained = async {
+            let _ = self
+                .shared
+                .commands
+                .send(Command::Shutdown { deadline })
+                .await;
+            self.closed().await;
+        };
+        let _ = tokio::time::timeout(deadline.saturating_add(CLOSE_GRACE), drained).await;
+    }
+}
+
+/// How long closing the socket may take after a drain.
+const CLOSE_GRACE: Duration = Duration::from_secs(1);
+
+/// A caller waiting for its answer. Dropped before it came — a timeout around the call, a
+/// `select!` — it withdraws the call, so that what the caller has given up on does not reach
+/// the peer later.
+struct Waiting<'a> {
+    shared: &'a Arc<Shared>,
+    number: u64,
+    answered: bool,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if self.answered {
+            return;
+        }
+        let abandon = Command::Abandon {
+            number: self.number,
+        };
+        if let Err(mpsc::error::TrySendError::Full(abandon)) =
+            self.shared.commands.try_send(abandon)
+        {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let commands = self.shared.commands.clone();
+                runtime.spawn(async move { commands.send(abandon).await });
             }
         }
     }
@@ -765,6 +914,8 @@ pub enum DisconnectReason {
     PongTimeout(Duration),
     /// No OCPP message arrived for this long — the CSMS's idle timeout.
     Idle(Duration),
+    /// The Charging Station is reconnecting to use a renewed TLS identity (A02.FR.08).
+    CertificateRenewal,
     /// The socket failed, or ended without a close frame.
     Transport(String),
 }
@@ -795,6 +946,7 @@ impl fmt::Display for DisconnectReason {
                 write!(f, "no pong within {}s of a WebSocket ping", after.as_secs())
             }
             Self::Idle(after) => write!(f, "no OCPP message for {}s", after.as_secs()),
+            Self::CertificateRenewal => f.write_str("switching to a renewed certificate"),
             Self::Transport(error) => write!(f, "transport: {}", Escaped(error)),
         }
     }
@@ -877,19 +1029,34 @@ impl fmt::Display for Escaped<'_> {
     }
 }
 
+/// How many of a peer's `SEND`s may wait for, or be in, their handler at once.
+const MAX_PENDING_SENDS: usize = 256;
+
+struct PendingCall {
+    number: u64,
+    /// Delivered even when nobody waits for the answer.
+    durable: bool,
+    reply: oneshot::Sender<CallAnswer>,
+}
+
 pub(crate) struct Driver<S: MessageStore> {
     pub engine: Engine<S>,
     pub shared: Arc<Shared>,
     pub handler: Arc<dyn Handler>,
     pub state: watch::Sender<SessionState>,
     pub started: tokio::time::Instant,
-    pending: HashMap<CallToken, oneshot::Sender<CallAnswer>>,
+    pending: HashMap<CallToken, PendingCall>,
+    /// Numbers the connections of this session, so that an answer goes to the connection its
+    /// request came from: a peer may use the same `MessageId` again on the next one.
+    connection: u64,
     timers: BTreeMap<Timer, Instant>,
     /// Bounds how many handler tasks may run at once for this session.
     ///
     /// The engine already caps the peer's unanswered calls; this caps the *work* they can
     /// start, so one talkative station cannot occupy the runtime on behalf of the rest.
     slots: Arc<Semaphore>,
+    /// Bounds how many `SEND`s may be waiting or running: no answer paces them.
+    sends: Arc<Semaphore>,
     /// How often to adopt what another process added to the store; `None` never.
     pub store_poll: Option<Duration>,
     /// How long the peer may go without sending an OCPP message; `None` for ever.
@@ -906,7 +1073,7 @@ pub(crate) struct Driver<S: MessageStore> {
 /// only a signal if an unanswered one eventually ends the session.
 #[derive(Clone, Copy, Debug)]
 pub struct Keepalive {
-    /// How often to send a ping. `None` disables both the ping and the timeout.
+    /// How often to send a ping. `None` or zero disables both the ping and the timeout.
     pub interval: Option<Duration>,
     /// How long to wait for the pong before giving up on the connection.
     pub timeout: Duration,
@@ -963,7 +1130,9 @@ impl<S: MessageStore> Driver<S> {
             started: tokio::time::Instant::now(),
             pending: HashMap::new(),
             timers: BTreeMap::new(),
+            connection: 0,
             slots: Arc::new(Semaphore::new(MAX_CONCURRENT_HANDLERS)),
+            sends: Arc::new(Semaphore::new(MAX_PENDING_SENDS)),
             store_poll: None,
             idle_timeout: None,
         }
@@ -989,12 +1158,16 @@ impl<S: MessageStore> Driver<S> {
     ///
     /// This cannot fail, only end: every way a socket can break is a reason to reconnect, and
     /// there is no error a caller could usefully do anything else with.
+    ///
+    /// `renewal` completing asks for a new connection: once the requests already received are
+    /// answered, or the call timeout later, after which the peer has stopped waiting for them.
     pub async fn run<St>(
         &mut self,
         socket: WebSocket<St>,
         commands: &mut mpsc::Receiver<Command>,
         version: Version,
         keepalive: Keepalive,
+        renewal: impl Future<Output = ()>,
     ) -> DisconnectReason
     where
         St: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
@@ -1002,6 +1175,7 @@ impl<S: MessageStore> Driver<S> {
         let compressed = socket.codec().is_compressed();
         let (mut sink, mut stream) = socket.split();
 
+        self.connection += 1;
         self.engine.handle(self.now(), Input::Connected { version });
         if self.store_poll.is_some() {
             self.adopt_pending();
@@ -1012,45 +1186,37 @@ impl<S: MessageStore> Driver<S> {
             compressed,
         });
 
-        let mut ping = keepalive.interval.map(|interval| {
-            let mut timer = tokio::time::interval(interval);
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            timer
-        });
-        let mut store_poll = self.store_poll.map(|interval| {
-            let mut timer =
-                tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            timer
-        });
+        let mut ping = Ticker::new(keepalive.interval, Duration::ZERO);
+        let mut store_poll = Ticker::new(self.store_poll, self.store_poll.unwrap_or_default());
         // `Some` while a ping is outstanding: the deadline by which a pong must arrive.
         let mut pong_due: Option<tokio::time::Instant> = None;
         // The deadline by which the peer must have said something in OCPP.
         let idle_timeout = self.idle_timeout;
         let mut idle_due = idle_timeout.map(|idle| tokio::time::Instant::now() + idle);
+        let mut renewal = std::pin::pin!(renewal);
+        // `Some` once a renewal is waiting: the latest moment to reconnect for it.
+        let mut renew_by: Option<tokio::time::Instant> = None;
 
         // Every failure inside the loop ends this *connection*, never the driver: the engine
         // has to be told the socket is gone so it can fail or requeue what was outstanding,
         // and a station has to be free to reconnect (Part 4 §5.4, which says to reconnect
         // when the connection is lost and does not enumerate the ways it can be lost).
         // Returning early — which a bare `?` on the write path did — skipped both.
-        let ended = loop {
+        let mut ended = loop {
             match self.flush(&mut sink).await {
                 Ok(Some(outcome)) => break outcome,
                 Ok(None) => {}
                 Err(error) => break DisconnectReason::Transport(error.to_string()),
+            }
+            if renew_by.is_some() && self.engine.awaiting_response() == 0 {
+                break DisconnectReason::CertificateRenewal;
             }
 
             let sleep = self.next_deadline();
             // No `biased`: a fair poll keeps a flood of application commands from starving
             // the socket, and vice versa.
             tokio::select! {
-                command = commands.recv() => {
-                    match command {
-                        Some(command) => self.apply(command),
-                        None => break DisconnectReason::Closed(CloseReason::Requested),
-                    }
-                }
+                Some(command) = commands.recv() => self.apply(command),
 
                 message = stream.next() => {
                     // A pong proves the peer is alive; RFC 6455 §5.5.3 does not require the
@@ -1066,13 +1232,9 @@ impl<S: MessageStore> Driver<S> {
                     }
                 }
 
-                () = sleep => {
-                    let now = self.now();
-                    self.engine.handle(now, Input::Timeout);
-                    self.timers.retain(|_, at| *at > now);
-                }
+                () = sleep => self.on_timeout(),
 
-                _ = async { ping.as_mut().expect("checked").tick().await }, if ping.is_some() => {
+                () = ping.tick() => {
                     if pong_due.is_none() {
                         pong_due = Some(tokio::time::Instant::now() + keepalive.timeout);
                     }
@@ -1081,47 +1243,84 @@ impl<S: MessageStore> Driver<S> {
                     }
                 }
 
-                _ = async { store_poll.as_mut().expect("checked").tick().await },
-                    if store_poll.is_some() =>
-                {
-                    self.adopt_pending();
-                }
+                () = store_poll.tick() => self.adopt_pending(),
 
                 // Part 4 §5.3: the ping is the end-to-end liveness check. A connection that
                 // stops answering is gone, however healthy the TCP socket still looks.
-                () = async { tokio::time::sleep_until(pong_due.expect("checked")).await },
-                    if pong_due.is_some() =>
-                {
+                () = until(pong_due) => {
                     break DisconnectReason::PongTimeout(keepalive.timeout);
                 }
 
+                () = &mut renewal, if renew_by.is_none() => {
+                    renew_by =
+                        Some(tokio::time::Instant::now() + self.engine.config().call_timeout);
+                }
+
+                () = until(renew_by) => break DisconnectReason::CertificateRenewal,
+
                 // The CSMS's idle timeout: a peer that keeps answering pings but never speaks
                 // OCPP holds a connection slot, and its identity, for nothing.
-                () = async { tokio::time::sleep_until(idle_due.expect("checked")).await },
-                    if idle_due.is_some() =>
-                {
+                () = until(idle_due) => {
                     break DisconnectReason::Idle(idle_timeout.unwrap_or_default());
                 }
             }
         };
 
         self.engine.handle(self.now(), Input::Disconnected);
-        let _ = self.flush(&mut sink).await;
-        self.publish(false, version);
+        // Losing the connection may be what completes a drain; the session is then over, not
+        // merely this connection.
+        if let (_, Some(closed)) = self.settle() {
+            ended = closed;
+        }
         let _ = self.shared.events.send(Event::Disconnected {
             reason: ended.clone(),
         });
         // Our own close frame: ours to send when the engine or an idle timeout ended it.
         let close = match &ended {
-            DisconnectReason::Closed(_) => Some(CloseFrame::new(CloseCode::NORMAL, "")),
+            DisconnectReason::Closed(_) | DisconnectReason::CertificateRenewal => {
+                Some(CloseFrame::new(CloseCode::NORMAL, ""))
+            }
             DisconnectReason::Idle(_) => Some(CloseFrame::new(CloseCode::POLICY, "idle")),
             _ => None,
         };
-        if let Some(frame) = close {
-            let _ = sink.send(Message::Close(Some(frame))).await;
+        // A peer that no longer answers gets no farewell: writing to it can only stall.
+        if !matches!(ended, DisconnectReason::PongTimeout(_)) {
+            if let Ok(socket) = stream.reunite(sink) {
+                finish(socket, close).await;
+            }
         }
-        let _ = sink.close().await;
         ended
+    }
+
+    /// Runs the session without a connection until `wait` completes: calls are queued, stored
+    /// or refused, timers fire, and a drain can finish.
+    ///
+    /// # Errors
+    ///
+    /// The engine closed the session; `wait` was dropped.
+    pub async fn offline<T>(
+        &mut self,
+        commands: &mut mpsc::Receiver<Command>,
+        wait: impl Future<Output = T>,
+    ) -> Result<T, DisconnectReason> {
+        let mut wait = std::pin::pin!(wait);
+        loop {
+            if let (_, Some(closed)) = self.settle() {
+                return Err(closed);
+            }
+            let sleep = self.next_deadline();
+            tokio::select! {
+                done = &mut wait => return Ok(done),
+                Some(command) = commands.recv() => self.apply(command),
+                () = sleep => self.on_timeout(),
+            }
+        }
+    }
+
+    fn on_timeout(&mut self) {
+        let now = self.now();
+        self.engine.handle(now, Input::Timeout);
+        self.timers.retain(|_, at| *at > now);
     }
 
     /// Handles one message off the socket. `Some` ends the connection.
@@ -1173,49 +1372,72 @@ impl<S: MessageStore> Driver<S> {
 
     /// Fails every outstanding call, for a session that ends without the engine running.
     pub fn abandon(&mut self, why: &CallFailure) {
-        for (_, reply) in self.pending.drain() {
-            let _ = reply.send(Err(why.clone()));
+        for (_, call) in self.pending.drain() {
+            let _ = call.reply.send(Err(why.clone()));
         }
     }
 
     fn apply(&mut self, command: Command) {
         match command {
             Command::Call {
+                number,
                 action,
                 payload,
                 options,
                 reply,
-            } => match self.engine.call_with(self.now(), &action, payload, options) {
-                Ok(token) => {
-                    self.pending.insert(token, reply);
+            } => {
+                let durable = options.persist.unwrap_or_else(|| {
+                    crate::actions::is_transaction_related(self.engine.version(), &action)
+                });
+                if reply.is_closed() && !durable {
+                    return;
                 }
-                Err(error) => {
-                    let _ = reply.send(Err(CallFailure::Rejected(CallError::internal(
-                        error.to_string(),
-                    ))));
+                match self.engine.call_with(self.now(), &action, payload, options) {
+                    Ok(token) => {
+                        let call = PendingCall {
+                            number,
+                            durable,
+                            reply,
+                        };
+                        self.pending.insert(token, call);
+                    }
+                    Err(error) => {
+                        let _ = reply.send(Err(CallFailure::Rejected(CallError::internal(
+                            error.to_string(),
+                        ))));
+                    }
                 }
-            },
+            }
+            Command::Abandon { number } => {
+                let abandoned = self
+                    .pending
+                    .iter()
+                    .find(|(_, call)| call.number == number && !call.durable)
+                    .map(|(token, _)| *token);
+                if let Some(token) = abandoned {
+                    self.engine.cancel(self.now(), token);
+                }
+            }
             Command::RejectResult { id, error } => {
                 // Only 2.1 has CALLRESULTERROR; on older versions the engine says so and the
                 // failure has already been reported to the caller.
                 let _ = self.engine.reject_result(self.now(), &id, error);
             }
-            Command::Respond { id, result } => {
+            Command::Respond {
+                connection,
+                id,
+                result,
+            } => {
+                // The connection that asked is gone, and with it whoever waited for this.
+                if connection != self.connection || !self.engine.is_connected() {
+                    return;
+                }
                 let now = self.now();
-                let outcome = match result {
+                // Each request is answered once, so its id is still open.
+                let _ = match result {
                     Ok(payload) => self.engine.respond(now, &id, &payload),
                     Err(error) => self.engine.respond_error(now, &id, error),
                 };
-                if let Err(error) = outcome {
-                    let _ = self.shared.events.send(Event::Violation(
-                        ProtocolViolation::UnexpectedResponse {
-                            id: match error {
-                                crate::engine::EngineError::NoSuchRequest(id) => id,
-                                _ => id,
-                            },
-                        },
-                    ));
-                }
             }
             Command::Shutdown { deadline } => {
                 let now = self.now();
@@ -1224,26 +1446,36 @@ impl<S: MessageStore> Driver<S> {
         }
     }
 
-    /// Drains the engine's outputs, writing frames and spawning handler tasks.
+    /// Carries out the engine's outputs and writes its frames.
     ///
     /// Returns `Some` when the engine asked for the connection to close.
     async fn flush<Si>(&mut self, sink: &mut Si) -> Result<Option<DisconnectReason>, TransportError>
     where
         Si: futures_util::Sink<Message, Error = WsError> + Unpin,
     {
+        let (frames, close) = self.settle();
+        if !frames.is_empty() {
+            for frame in frames {
+                sink.feed(Message::Text(frame)).await?;
+            }
+            sink.flush().await?;
+        }
+        Ok(close)
+    }
+
+    /// Carries out the engine's outputs — completing calls, spawning handler tasks, arming
+    /// timers — and returns the frames to write, and why to close if the engine wants that.
+    fn settle(&mut self) -> (Vec<String>, Option<DisconnectReason>) {
         let mut close = None;
-        let mut wrote = false;
+        let mut frames = Vec::new();
         while let Some(output) = self.engine.poll_output() {
             match output {
-                Output::Transmit(text) => {
-                    sink.feed(Message::Text(text)).await?;
-                    wrote = true;
-                }
+                Output::Transmit(text) => frames.push(text),
                 Output::Request(request) => self.dispatch(request),
                 Output::Outcome(outcome) => {
-                    if let Some(reply) = self.pending.remove(&outcome.token) {
+                    if let Some(call) = self.pending.remove(&outcome.token) {
                         let id = outcome.id;
-                        let _ = reply.send(outcome.result.map(|answer| (answer, id)));
+                        let _ = call.reply.send(outcome.result.map(|answer| (answer, id)));
                     }
                 }
                 Output::SetTimer { timer, at } => {
@@ -1270,12 +1502,9 @@ impl<S: MessageStore> Driver<S> {
                 }
             }
         }
-        if wrote {
-            sink.flush().await?;
-        }
         let version = self.engine.version();
         self.publish(self.engine.is_connected(), version);
-        Ok(close)
+        (frames, close)
     }
 
     fn dispatch(&self, request: IncomingRequest) {
@@ -1283,7 +1512,21 @@ impl<S: MessageStore> Driver<S> {
         let shared = self.shared.clone();
         let slots = self.slots.clone();
         let ctx = Ctx::new(shared.clone(), self.engine.version(), request.id.clone());
-        let is_send = request.kind == crate::message::MessageKind::Send;
+        let connection = self.connection;
+        // FR.07 — a SEND is never answered.
+        let send = if request.kind == crate::message::MessageKind::Send {
+            let Ok(permit) = self.sends.clone().try_acquire_owned() else {
+                let _ = shared
+                    .events
+                    .send(Event::Violation(ProtocolViolation::TooManySends {
+                        action: request.action,
+                    }));
+                return;
+            };
+            Some(permit)
+        } else {
+            None
+        };
         let id = request.id.clone();
         tokio::spawn(async move {
             // Acquiring the permit *inside* the task keeps the driver loop non-blocking:
@@ -1292,11 +1535,15 @@ impl<S: MessageStore> Driver<S> {
                 return;
             };
             let result = handler.on_request(ctx, request).await;
-            // FR.07 — a SEND is never answered.
-            if is_send {
+            if send.is_some() {
                 return;
             }
-            let _ = shared.commands.send(Command::Respond { id, result }).await;
+            let respond = Command::Respond {
+                connection,
+                id,
+                result,
+            };
+            let _ = shared.commands.send(respond).await;
         });
     }
 
@@ -1350,6 +1597,7 @@ mod tests {
             session: SessionContext::empty(),
             decode: DecodeOptions::default(),
             commands,
+            calls: AtomicU64::new(0),
             events: broadcast::channel(1).0,
             state,
             ended: watch::channel(None).0,
