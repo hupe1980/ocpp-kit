@@ -17,6 +17,8 @@ pub mod csms;
 mod decimal;
 pub mod decode;
 pub mod engine;
+#[cfg(feature = "std")]
+mod journal;
 pub mod message;
 pub mod metering;
 pub mod rpc;

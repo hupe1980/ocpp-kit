@@ -408,7 +408,7 @@ async fn connected() -> (
     let identity = Identity::new(STATION).unwrap();
     // The station's session has to be registered before the CSMS can call it back.
     for _ in 0..50 {
-        if csms_handle.session(&identity).await.is_some() {
+        if csms_handle.session(&identity).is_some() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;

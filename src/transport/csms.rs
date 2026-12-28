@@ -13,12 +13,11 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use futures_util::SinkExt as _;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::decode::DecodeOptions;
 use crate::engine::{
@@ -30,14 +29,14 @@ use crate::version::{Subprotocol, Version};
 
 use super::TransportError;
 use super::connection::{
-    BoxFuture, DisconnectReason, Driver, EndGuard, Ended, Escaped, Handle, Handler, Keepalive,
-    SessionContext, SessionState, Shared,
+    BoxFuture, Command, DisconnectReason, Driver, EndGuard, Ended, Escaped, Events, Handle,
+    Handler, Keepalive, SessionContext, SessionState, Shared,
 };
 use super::security::{Credentials, SecurityProfile};
 use super::stream::MaybeTls;
 use super::ws::handshake::{UpgradeDefect, read_request, write_accept, write_refusal};
 use super::ws::{
-    CloseCode, CloseFrame, Config as WsConfig, Message, Role as WsRole, WebSocket, WsCodec,
+    CloseCode, CloseFrame, Config as WsConfig, Role as WsRole, WebSocket, WsCodec, finish,
 };
 
 /// What a CSMS is told about a connecting Charging Station.
@@ -59,7 +58,7 @@ pub struct Auth {
     /// credentials profile 1. Never the listener's configuration.
     ///
     /// On a listener built with
-    /// [`ServerTls::with_optional_client_auth`](super::ServerTls::with_optional_client_auth),
+    /// [`ServerTlsBuilder::allow_missing_client_certificate`](super::ServerTlsBuilder::allow_missing_client_certificate),
     /// comparing this with the profile the station is provisioned for is **the
     /// authenticator's job**: A00.FR.002 makes the CSMS terminate a station that connects
     /// with a different profile, and only the CSMS's records know which one that is. See
@@ -228,6 +227,8 @@ pub enum SessionEvent {
     Opened {
         /// Which station.
         identity: Identity,
+        /// Which of its sessions.
+        session: SessionId,
         /// The negotiated version.
         version: Version,
         /// Where it connected from.
@@ -236,9 +237,14 @@ pub enum SessionEvent {
         compressed: bool,
     },
     /// A station's session ended.
+    ///
+    /// A superseded session closes *after* its successor opened, so compare `session` before
+    /// calling the station offline.
     Closed {
         /// Which station.
         identity: Identity,
+        /// Which of its sessions.
+        session: SessionId,
         /// Why — [`DisconnectReason::Idle`] for the
         /// [`idle_timeout`](CsmsBuilder::idle_timeout), [`DisconnectReason::PongTimeout`] for
         /// keepalive, and so on.
@@ -250,7 +256,7 @@ pub enum SessionEvent {
     /// Once per episode — the first refusal after a message that was admitted — so a flood
     /// cannot crowd lifecycle events out of this stream. Disconnecting or blocking the
     /// station is the CSMS's call:
-    /// `handle.session(&identity).await.map(|s| s.shutdown(deadline))`.
+    /// `handle.session(&identity).map(|s| s.shutdown(deadline))`.
     RateLimited {
         /// Which station.
         identity: Identity,
@@ -259,6 +265,8 @@ pub enum SessionEvent {
     Superseded {
         /// Which station.
         identity: Identity,
+        /// The older session.
+        session: SessionId,
     },
     /// A station broke a protocol rule. Never fatal by itself; the session continues.
     ///
@@ -691,17 +699,38 @@ impl CsmsBuilder {
     }
 }
 
+/// Tells the sessions of a CSMS apart, including two of the same station.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SessionId(u64);
+
+impl std::fmt::Display for SessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 #[derive(Default)]
 struct Router {
-    sessions: Mutex<HashMap<Identity, Session>>,
-    /// Hands out a distinct number to every session ever opened.
-    next_session: std::sync::atomic::AtomicU64,
+    /// Held only for as long as it takes to look something up, never across an `await`.
+    table: Mutex<Table>,
+    /// Tells [`Csms::serve`] to stop accepting.
+    closing: watch::Sender<bool>,
+}
+
+#[derive(Default)]
+struct Table {
+    sessions: HashMap<Identity, Session>,
+    next_id: u64,
 }
 
 impl Router {
-    fn next_session_id(&self) -> u64 {
-        self.next_session
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    fn table(&self) -> MutexGuard<'_, Table> {
+        // Nothing panics while holding it, and a map is consistent between calls anyway.
+        self.table.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_closing(&self) -> bool {
+        *self.closing.borrow()
     }
 }
 
@@ -711,7 +740,7 @@ struct Session {
     /// Without it, a superseded session tearing down would remove the entry its successor had
     /// already installed, and the station would be connected but unreachable through
     /// [`CsmsHandle`] until it reconnected again.
-    id: u64,
+    id: SessionId,
     handle: Handle,
     task: tokio::task::JoinHandle<()>,
 }
@@ -757,7 +786,7 @@ impl Csms {
         }
     }
 
-    /// Serves until the listener fails.
+    /// Serves until [`CsmsHandle::shutdown`], or until the listener fails.
     pub async fn serve(self) -> Result<(), TransportError> {
         let listener = TcpListener::bind(self.bind).await?;
         #[cfg(feature = "tracing")]
@@ -768,8 +797,12 @@ impl Csms {
     /// Serves on a listener the caller already bound — for tests, and for socket activation.
     pub async fn serve_on(self, listener: TcpListener) -> Result<(), TransportError> {
         let server = Arc::new(self);
+        let mut closing = server.router.closing.subscribe();
         loop {
-            let (stream, remote) = listener.accept().await?;
+            let (stream, remote) = tokio::select! {
+                accepted = super::stream::accept(&listener) => accepted?,
+                _ = closing.wait_for(|closing| *closing) => return Ok(()),
+            };
             // Admission control before the task, not inside it: a peer that opens sockets
             // faster than they can be handshaked must be made to wait on the accept queue,
             // where the kernel bounds it, rather than in a task of its own.
@@ -940,7 +973,9 @@ impl Csms {
             }
         };
 
-        if self.router.sessions.lock().await.len() >= self.max_connections {
+        // Answered here while there is still an HTTP status to answer with, and decided for
+        // good when the session is registered.
+        if self.router.is_closing() || !self.has_room(&self.router.table(), &identity) {
             self.refuse(
                 &mut socket,
                 Some(identity),
@@ -970,18 +1005,12 @@ impl Csms {
             // A pin refusal looks exactly the same on the wire: the station learns nothing
             // about what it is provisioned for.
             write_accept(&mut socket, &key, None, None).await?;
-            let mut ws = super::ws::attach(
+            let ws = super::ws::attach(
                 socket,
                 WsCodec::new(WsRole::Server, self.ws_config),
                 &request.head.rest,
             );
-            let _ = ws
-                .send(Message::Close(Some(CloseFrame::new(
-                    CloseCode::PROTOCOL_ERROR,
-                    "no common OCPP subprotocol",
-                ))))
-                .await;
-            let _ = ws.close().await;
+            let frame = CloseFrame::new(CloseCode::PROTOCOL_ERROR, "no common OCPP subprotocol");
             let reason = match admission.version {
                 None => Refusal::NoCommonVersion { offered },
                 Some(required) => Refusal::VersionNotOffered { required, offered },
@@ -991,6 +1020,7 @@ impl Csms {
                 remote,
                 reason,
             });
+            finish(ws, Some(frame)).await;
             return Ok(());
         };
 
@@ -1043,25 +1073,30 @@ impl Csms {
         });
     }
 
-    /// With supersede off, the newer connection goes: closed with 1008, and reported.
-    async fn refuse_duplicate(
+    /// Whether one more session fits. A station that replaces its own session always does: it
+    /// must not be locked out by the connection it has just lost.
+    fn has_room(&self, table: &Table, identity: &Identity) -> bool {
+        table.sessions.len() < self.max_connections || table.sessions.contains_key(identity)
+    }
+
+    /// Refuses a connection whose handshake is complete, with a close frame, and reports it.
+    async fn refuse_open(
         &self,
-        mut socket: WebSocket<MaybeTls>,
+        socket: WebSocket<MaybeTls>,
         identity: Identity,
         remote: SocketAddr,
+        reason: Refusal,
     ) {
-        let _ = socket
-            .send(Message::Close(Some(CloseFrame::new(
-                CloseCode::POLICY,
-                "already connected",
-            ))))
-            .await;
-        let _ = socket.close().await;
+        let frame = match reason {
+            Refusal::Duplicate => CloseFrame::new(CloseCode::POLICY, "already connected"),
+            _ => CloseFrame::new(CloseCode::TRY_AGAIN_LATER, "at capacity"),
+        };
         let _ = self.events.send(SessionEvent::Refused {
             identity: Some(identity),
             remote,
-            reason: Refusal::Duplicate,
+            reason,
         });
+        finish(socket, Some(frame)).await;
     }
 
     async fn run_session(
@@ -1072,10 +1107,14 @@ impl Csms {
         remote: SocketAddr,
         session: SessionContext,
     ) {
-        let (commands_tx, mut commands_rx) = mpsc::channel(64);
+        let (commands_tx, commands_rx) = mpsc::channel(64);
         let (events_tx, session_events) = broadcast::channel(256);
         // Subscribed before the driver starts, so nothing the session emits can be missed.
-        lift_to_fleet(session_events, self.events.clone(), identity.clone());
+        lift_to_fleet(
+            Events::new(session_events),
+            self.events.clone(),
+            identity.clone(),
+        );
         let (state_tx, state_rx) = watch::channel(SessionState {
             connected: false,
             version,
@@ -1088,6 +1127,7 @@ impl Csms {
             session,
             decode: (self.decode)(&identity),
             commands: commands_tx,
+            calls: std::sync::atomic::AtomicU64::new(0),
             events: events_tx,
             state: state_rx,
             ended: watch::channel(None).0,
@@ -1110,83 +1150,106 @@ impl Csms {
         let mut driver = Driver::new(engine, shared.clone(), self.handler.clone(), state_tx);
         driver.idle_timeout = self.idle_timeout;
 
-        let session_id = self.router.next_session_id();
-
-        // Single active connection per identity: the newer one wins, and the older is drained
-        // rather than cut, so an in-flight answer still reaches the station.
-        let superseded = {
-            let mut sessions = self.router.sessions.lock().await;
-            match sessions.remove(&identity) {
-                Some(previous) if self.supersede => {
+        // One critical section from the look-up to the entry: two connections of one station
+        // arriving together must find each other.
+        let refused = {
+            let mut table = self.router.table();
+            if self.router.is_closing() || !self.has_room(&table, &identity) {
+                Some((socket, Refusal::AtCapacity))
+            } else if !self.supersede && table.sessions.contains_key(&identity) {
+                Some((socket, Refusal::Duplicate))
+            } else {
+                let session = SessionId(table.next_id);
+                table.next_id += 1;
+                if let Some(previous) = table.sessions.remove(&identity) {
                     let _ = self.events.send(SessionEvent::Superseded {
                         identity: identity.clone(),
+                        session: previous.id,
                     });
-                    Some(previous)
+                    self.drain_superseded(previous);
                 }
-                Some(previous) => {
-                    // Keep the older session; the newer connection is the one that goes —
-                    // with a close frame and an event, not a dropped socket.
-                    sessions.insert(identity.clone(), previous);
-                    drop(sessions);
-                    self.refuse_duplicate(socket, identity, remote).await;
-                    return;
-                }
-                None => None,
+                let _ = self.events.send(SessionEvent::Opened {
+                    identity: identity.clone(),
+                    session,
+                    version,
+                    remote,
+                    compressed: socket.codec().is_compressed(),
+                });
+                let task = tokio::spawn(self.clone().drive(
+                    driver,
+                    commands_rx,
+                    socket,
+                    version,
+                    identity.clone(),
+                    session,
+                ));
+                table.sessions.insert(
+                    identity.clone(),
+                    Session {
+                        id: session,
+                        handle,
+                        task,
+                    },
+                );
+                None
             }
         };
-        if let Some(previous) = superseded {
-            let drain = self.supersede_drain;
-            tokio::spawn(async move {
-                // The drain gets its deadline before the task is cut: aborting first kills
-                // the driver loop, so the in-flight answer never reaches the station.
-                let _ = tokio::time::timeout(drain, previous.handle.shutdown(drain)).await;
-                previous.task.abort();
-            });
+        if let Some((socket, reason)) = refused {
+            self.refuse_open(socket, identity, remote, reason).await;
         }
+    }
 
-        let _ = self.events.send(SessionEvent::Opened {
-            identity: identity.clone(),
-            version,
-            remote,
-            compressed: socket.codec().is_compressed(),
+    /// Lets a superseded session finish what it is answering before it is cut.
+    fn drain_superseded(&self, previous: Session) {
+        let drain = self.supersede_drain;
+        tokio::spawn(async move {
+            // The drain gets its deadline before the task is cut: aborting first kills the
+            // driver loop, so the in-flight answer never reaches the station.
+            let _ = tokio::time::timeout(drain, previous.handle.shutdown(drain)).await;
+            previous.task.abort();
         });
+    }
 
-        let server = self.clone();
-        let session_identity = identity.clone();
-        let keepalive = self.keepalive;
-        let task = tokio::spawn(async move {
-            let _guard = EndGuard(driver.shared.clone());
-            let reason = driver
-                .run(socket, &mut commands_rx, version, keepalive)
-                .await;
-            driver.abandon(&CallFailure::Disconnected);
-            driver.shared.end(Ended::Disconnected(reason.clone()));
+    /// Runs one session to its end and takes it off the table.
+    async fn drive(
+        self: Arc<Self>,
+        mut driver: Driver<MemStore>,
+        mut commands: mpsc::Receiver<Command>,
+        socket: WebSocket<MaybeTls>,
+        version: Version,
+        identity: Identity,
+        session: SessionId,
+    ) {
+        let _guard = EndGuard(driver.shared.clone());
+        let reason = driver
+            .run(
+                socket,
+                &mut commands,
+                version,
+                self.keepalive,
+                std::future::pending(),
+            )
+            .await;
+        driver.abandon(&CallFailure::Disconnected);
+        {
+            // Remove *this* session, not whichever one holds the identity now: a superseded
+            // session finishing must not evict the successor that replaced it, which would
+            // leave a connected station unreachable through `CsmsHandle`.
+            let mut table = self.router.table();
+            if table
+                .sessions
+                .get(&identity)
+                .is_some_and(|current| current.id == session)
             {
-                // Remove *this* session, not whichever one holds the identity now: a
-                // superseded session finishing must not evict the successor that replaced it,
-                // which would leave a connected station unreachable through `CsmsHandle`.
-                let mut sessions = server.router.sessions.lock().await;
-                if sessions
-                    .get(&session_identity)
-                    .is_some_and(|session| session.id == session_id)
-                {
-                    sessions.remove(&session_identity);
-                }
+                table.sessions.remove(&identity);
             }
-            let _ = server.events.send(SessionEvent::Closed {
-                identity: session_identity,
-                reason,
-            });
-        });
-
-        self.router.sessions.lock().await.insert(
+        }
+        driver.shared.end(Ended::Disconnected(reason.clone()));
+        let _ = self.events.send(SessionEvent::Closed {
             identity,
-            Session {
-                id: session_id,
-                handle,
-                task,
-            },
-        );
+            session,
+            reason,
+        });
     }
 }
 
@@ -1203,28 +1266,31 @@ pub struct CsmsHandle {
 
 impl CsmsHandle {
     /// The session for one station, if it is connected.
-    pub async fn session(&self, identity: &Identity) -> Option<Handle> {
+    #[must_use]
+    pub fn session(&self, identity: &Identity) -> Option<Handle> {
         self.router
+            .table()
             .sessions
-            .lock()
-            .await
             .get(identity)
             .map(|session| session.handle.clone())
     }
 
     /// Every connected station.
-    pub async fn sessions(&self) -> Vec<Identity> {
-        self.router.sessions.lock().await.keys().cloned().collect()
+    #[must_use]
+    pub fn sessions(&self) -> Vec<Identity> {
+        self.router.table().sessions.keys().cloned().collect()
     }
 
     /// How many stations are connected.
-    pub async fn len(&self) -> usize {
-        self.router.sessions.lock().await.len()
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.router.table().sessions.len()
     }
 
     /// Whether any station is connected.
-    pub async fn is_empty(&self) -> bool {
-        self.len().await == 0
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// Sends a typed request to one station and waits for its answer.
@@ -1244,7 +1310,7 @@ impl CsmsHandle {
         request: R,
         options: CallOptions,
     ) -> Result<R::Response, CallFailure> {
-        match self.session(identity).await {
+        match self.session(identity) {
             Some(handle) => handle.call_with(request, options).await,
             None => Err(CallFailure::Disconnected),
         }
@@ -1255,7 +1321,7 @@ impl CsmsHandle {
     where
         R: Request<Response = NoResponse> + Unconfirmed,
     {
-        match self.session(identity).await {
+        match self.session(identity) {
             Some(handle) => handle.send(request).await,
             None => Err(CallFailure::Disconnected),
         }
@@ -1263,17 +1329,20 @@ impl CsmsHandle {
 
     /// Subscribes to connect / disconnect / refusal events.
     #[must_use]
-    pub fn events(&self) -> broadcast::Receiver<SessionEvent> {
-        self.events.subscribe()
+    pub fn events(&self) -> Events<SessionEvent> {
+        Events::new(self.events.subscribe())
     }
 
-    /// Drains every session and closes it.
+    /// Stops accepting connections, then drains every session and closes it.
+    ///
+    /// [`Csms::serve`] returns. The stations reconnect to whatever listens next.
     pub async fn shutdown(&self, deadline: Duration) {
+        // Before the table is read, so that no session can slip in behind it.
+        self.router.closing.send_replace(true);
         let handles: Vec<Handle> = self
             .router
+            .table()
             .sessions
-            .lock()
-            .await
             .values()
             .map(|session| session.handle.clone())
             .collect();
@@ -1289,17 +1358,12 @@ impl CsmsHandle {
 /// Lifts what an operator watches across a fleet — violations, repairs, rate limiting — from one
 /// session's channel onto the CSMS-wide stream, tagged with the station.
 fn lift_to_fleet(
-    mut session_events: broadcast::Receiver<super::Event>,
+    mut session_events: Events<super::Event>,
     fleet: broadcast::Sender<SessionEvent>,
     identity: Identity,
 ) {
     tokio::spawn(async move {
-        loop {
-            let event = match session_events.recv().await {
-                Ok(event) => event,
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
-            };
+        while let Some(event) = session_events.recv().await {
             let lifted = match event {
                 super::Event::Violation(violation) => SessionEvent::Violation {
                     identity: identity.clone(),

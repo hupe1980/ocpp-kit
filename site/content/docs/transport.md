@@ -45,24 +45,19 @@ let handle = station.spawn()?;
 * **Reconnect keeps the engine.** Queue, boot state and heartbeat survive a reconnect, so a
   station does not repeat `BootNotification` on one (Part 4 §5.4). The back-off is the
   specification's own: `wait_minimum + random(random_range)`, doubled up to `repeat_times`
-  and then held. The random part is drawn from the operating system, not the clock — a fleet
-  is exactly the population whose clocks are synchronised to one NTP source, so clock-derived
-  jitter is correlated precisely where §5.4 needs it not to be.
-* **A session that ends badly is still just a session.** A failed write or a peer that breaks
-  the WebSocket protocol ends the *connection* and starts the back-off; it does not stop the
-  station. §5.4 says to reconnect when the connection is lost and does not carve out the ways
-  in which it can be lost.
+  and then held. The random part comes from the operating system, not the clock, which a fleet
+  synchronises.
+* **Every lost connection is retried.** A failed write or a peer that breaks the WebSocket
+  protocol ends the *connection* and starts the back-off; it does not stop the station.
 * **Basic auth is version-correct.** 1.6's `AuthorizationKey` is a hexadecimal string whose
   *decoded octets* are the password; 2.x's `BasicAuthPassword` is sent as UTF-8 and must be
   a `passwordString` of at least 16 characters (A00.FR.205). `BasicAuthPassword::for_version`
   picks the right one; an identity containing `:` (A00.FR.204), and a URL carrying
   `user:password@`, are rejected at build time — the password has its own field, and would
   otherwise be echoed into every event and error that names the URL.
-* **An unanswered ping ends the session.** Part 4 §5.3 makes the WebSocket ping the
-  end-to-end liveness check, and it is only a check if something acts on the silence: a mobile
-  network that drops a connection leaves a socket that stays writable for minutes. `Keepalive`
-  carries both halves — how often to ping, and how long to wait for the pong — and the timeout
-  turns a dead link into a reconnect instead of a hang.
+* **An unanswered ping ends the session** (Part 4 §5.3), so a link the network has dropped becomes
+  a reconnect instead of a hang. `Keepalive` says how often to ping and how long to wait for the
+  pong.
 * **Compression is offered** when the `compression` feature is on — optional for a station,
   recommended by Part 4 §3.4. See [the WebSocket layer](@/docs/websocket.md).
 
@@ -79,7 +74,7 @@ let handle = station.spawn()?;
 
 let mut events = handle.events();
 tokio::spawn(async move {
-    while let Ok(event) = events.recv().await {
+    while let Some(event) = events.recv().await {
         if let Event::ConnectFailed { attempt, configuration_slot, error } = event {
             // "the CSMS rejected the handshake with HTTP 401", "server did not select a
             // WebSocket subprotocol (Part 4 §3.1.2)", a TLS or I/O error …
@@ -105,11 +100,26 @@ match handle.closed().await {
 | `Stopped` | the task was aborted or panicked |
 
 `Handle::wait_ready` — connected and `BootNotification` accepted — fails with the same `Ended`,
-and `Station::run` returns it; `run`'s `Err` is reserved for a station that could not start. To
-make a call fail fast with the cause instead of waiting in the offline queue, race it:
-`tokio::select! { r = handle.call(req) => r?, ended = handle.closed() => return Err(ended.into()) }`.
-The CSMS's per-station `Handle` has `closed()` too, resolving to the reason the fleet's
+and `Station::run` returns it; `run`'s `Err` is reserved for a station that could not start. The
+CSMS's per-station `Handle` has `closed()` too, resolving to the reason the fleet's
 `SessionEvent::Closed` carries.
+
+### While the station is offline
+
+| Call | Offline |
+|---|---|
+| transaction message | queued, and stored before `call` waits; delivered in order later, even if nobody waits |
+| `BootNotification` | waits for the connection |
+| anything else | fails with `CallFailure::Disconnected`; `CallOptions::queue_when_offline` makes it wait |
+
+Dropping a call's future — a `timeout` around it, a `select!` — withdraws the call if it has not
+been sent, unless it is a transaction message. `connect_timeout` (30 s) bounds each attempt, so a
+server that accepts the TCP connection and says nothing costs one attempt. `Handle::shutdown`
+works offline too.
+
+A station that offers several versions learns the chosen one from
+`Handle::wait_connected().await?`, before it builds its `BootNotification`: 1.6 and 2.x have
+different payloads.
 
 ### Network configuration slots
 
@@ -119,7 +129,9 @@ priority list (`OCPPCommCtrlr.NetworkConfigurationPriority`) and a per-slot atte
 B10 — a configuration change rather than a reflash.
 
 ```rust,no_run
-use ocpp_kit::transport::{BasicAuthPassword, NetworkProfile, NetworkProfiles, SecurityProfile, Station};
+use ocpp_kit::transport::{
+    BasicAuthPassword, ClientTls, NetworkProfile, NetworkProfiles, SecurityProfile, Station,
+};
 use std::time::Duration;
 
 # fn build() -> Result<(), Box<dyn std::error::Error>> {
@@ -129,10 +141,12 @@ let station = Station::builder()
     .network_profiles(
         NetworkProfiles::new([
             NetworkProfile::new(0, "wss://old-csms.example.com/ocpp")
-                .security_profile(SecurityProfile::BasicAuth)
+                .security_profile(SecurityProfile::TlsBasicAuth)
+                .tls(ClientTls::with_root_file("old-root.pem")?)
                 .password(password()),
             NetworkProfile::new(1, "wss://new-csms.example.com/ocpp")
-                .security_profile(SecurityProfile::BasicAuth)
+                .security_profile(SecurityProfile::TlsBasicAuth)
+                .tls(ClientTls::with_root_file("new-root.pem")?)
                 .password(password())
                 // Part 4 §4.1.1: overrides the default message timeout while this slot is active.
                 .message_timeout(Duration::from_secs(45)),
@@ -154,7 +168,8 @@ slot than last time re-opens the boot gate, so the station registers with the ne
 (B10.FR.10): `Event::BootState(Idle)` is the cue to send `BootNotification`. A
 successful connection resets the attempt counter, so a flapping link does not walk the list,
 and `Event::NetworkProfileSelected` reports the slot in use — what
-`OCPPCommCtrlr.ActiveNetworkProfile` shows the CSMS.
+`OCPPCommCtrlr.ActiveNetworkProfile` shows the CSMS. A connection with a higher security profile
+[removes the slots with a lower one](@/docs/security.md#no-way-back-down).
 
 ## CSMS
 
@@ -167,7 +182,12 @@ use ocpp_kit::Version;
 let csms = Csms::builder()
     .bind("0.0.0.0:9000".parse()?)
     .versions([Version::V2_1, Version::V2_0_1, Version::V1_6])
-    .tls(ServerTls::with_client_auth("csms-chain.pem", "csms-key.pem", "station-roots.pem")?)
+    .tls(
+        ServerTls::builder()
+            .certificate("csms-chain.pem", "csms-key.pem")?
+            .client_roots("station-roots.pem")?
+            .build()?,
+    )
     .authenticate(|auth: Auth| async move { check(&auth).await })
     // Vendor quirk profiles: forgiving with the fleet that needs it, strict with the rest.
     .decode_options_for(|identity| {
@@ -186,19 +206,15 @@ let csms = Csms::builder()
 # async fn check(_: &Auth) -> AuthOutcome { AuthOutcome::accept() }
 ```
 
-The HTTP upgrade is performed by this crate rather than handed to a WebSocket callback,
-because OCPP puts requirements on it a synchronous callback cannot meet: authentication is a
-database lookup, so it has to be `async`; an unknown identity should be answered **404** (Part 4
-§3.2; §3.3 in 2.1) and bad credentials **401** (HTTP Basic), so an operator can tell a typo from a
-wrong password; and a client whose subprotocols the CSMS does not agree to must get a
-*successful* handshake with no `Sec-WebSocket-Protocol` header, followed by an immediate close.
+Authentication is `async`, so it can be a database lookup. An unknown identity is answered **404**
+(Part 4 §3.2; §3.3 in 2.1) and bad credentials **401**, so an operator can tell a typo from a wrong
+password. A client whose subprotocols the CSMS does not agree to gets a *successful* handshake with
+no `Sec-WebSocket-Protocol` header, followed by an immediate close.
 
 ### What the authenticator resolved rides the session
 
-An authenticator has already looked the station up to decide whether to admit it. Hanging that
-lookup on the session spares every handler a second map keyed on `Identity` — and spares it
-the question of what to do when that map misses for a station the authenticator definitely
-admitted. The same lookup knows which version the station is provisioned for, so it can pin it:
+The authenticator has already looked the station up. `Admission` keeps the result on the session,
+so handlers need no second lookup, and pins the version the station is provisioned for:
 
 ```rust,no_run
 use ocpp_kit::transport::{Admission, Auth, AuthOutcome, Ctx};
@@ -235,13 +251,18 @@ The router keeps one session per identity. A station that reconnects after a net
 supersedes its own zombie session: the old one is given `supersede_drain` to finish its
 in-flight answer before it is cut, and it can only ever remove *its own* entry from the router,
 never the successor that replaced it. `CsmsHandle::call(&identity, request)` reaches any
-connected station from anywhere in your application.
+connected station from anywhere in your application. A reconnect is `Opened`, `Superseded`,
+then a late `Closed`; each names its `SessionId`, so compare that before calling a station
+offline.
+
+`CsmsHandle::shutdown(deadline)` drains every session, closes it and makes `Csms::serve` return.
 
 ### Bounding the station edge
 
-`max_connections` bounds established sessions, which is no help against a peer that opens
-sockets and then says nothing — so `max_pending_handshakes` bounds the other half and
-`handshake_timeout` makes each of those slots turn over. Per session, handler tasks are bounded
+`max_connections` bounds established sessions, `max_pending_handshakes` the ones still opening, and
+`handshake_timeout` how long each of those may take. A station reconnecting at capacity takes
+the place of its own old session. A peer that stops reading is dropped after 30 s without
+progress. Per session, handler tasks are bounded
 too: a peer that ignores the one-outstanding-`CALL` rule is served, but not at unlimited cost.
 
 Those bound what is *in flight*. Two settings bound what an authenticated station does with its
@@ -281,6 +302,7 @@ counts (G02.FR.04); pings do not (Part 4 §5.3). A conforming station sends a `H
 | `PongTimeout(timeout)` | a WebSocket ping went unanswered |
 | `PeerClosed(frame)` | the peer sent a close frame |
 | `Closed(reason)` | the engine closed it: drained, drain timed out, or requested |
+| `CertificateRenewal` | the station reconnects with its [renewed certificate](@/docs/security.md#renewing-certificates-while-connected) |
 | `Transport(error)` | the socket failed or ended without a close frame |
 
 `Display` is one log line with the peer's text escaped. A station reconnects after every reason
@@ -299,7 +321,7 @@ response, and a pin refusal the same handshake as a version mismatch.
 | `UsernameMismatch` | 401 | Basic username ≠ the identity in the URL (A00.FR.204/207) |
 | `Rejected` | 401 | the authenticator rejected the credentials |
 | `Unknown` | 404 | the authenticator does not know the identity |
-| `AtCapacity` | 503 | `max_connections` sessions are open |
+| `AtCapacity` | 503 | `max_connections` sessions are open; closed with 1013 if the last place went during the handshake |
 | `NoCommonVersion { offered }` | 101 | none of the offered versions is served |
 | `VersionNotOffered { required, offered }` | 101 | the pinned version was not offered, or is not served |
 | `Duplicate` | 101 | a session for the identity is open and `supersede_existing(false)`; closed with 1008 |
@@ -315,7 +337,7 @@ safe to log:
 
 | `UpgradeDefect` | Status | Refused |
 |---|---|---|
-| `MalformedRequest` | 400 | a request line that is not `GET /path HTTP/x.y`; a header line with whitespace before the colon, a folded line, or no colon |
+| `MalformedRequest` | 400 | a request line that is not `GET /path HTTP/x.y`; a header line with whitespace before the colon, a folded line, or no colon, or a control character |
 | `MethodNotAllowed` | 405 + `Allow: GET` | any method but `GET` |
 | `HttpVersion` | 400 | below HTTP/1.1 |
 | `NotAnUpgrade` | 400 | no `Upgrade: websocket` or `Connection: Upgrade` |
@@ -338,7 +360,7 @@ use ocpp_kit::types::Identity;
 # fn build() -> Result<(), Box<dyn std::error::Error>> {
 let controller = LocalController::builder()
     .bind("0.0.0.0:9100".parse()?)
-    .upstream("wss://csms.example.com/ocpp")
+    .upstream("wss://csms.example.com")   // the path is the station's own
     // The site controller owns smart charging; the CSMS may not address the stations directly.
     .relay(|_: &Identity, direction: Direction, frame: &Frame<'_>| {
         if direction == Direction::Southbound && frame.action() == Some("SetChargingProfile") {
@@ -352,7 +374,9 @@ let controller = LocalController::builder()
 ```
 
 * **§6.2** — one upstream connection per attached station, under the *station's* identity and
-  path, so the CSMS cannot tell the controller is there.
+  path, so the CSMS cannot tell the controller is there. If the CSMS refuses the station (401,
+  403, 404, 503, or no common version), the station gets the same refusal; a CSMS that cannot be
+  reached is a 502, one that does not answer within `connect_timeout` (20 s) a 504.
 * **§6.3** — losing either leg closes the other, which is what makes the station start
   queueing its transaction messages instead of believing it is still online.
 * **§6.4** — the relay never originates a `CALL` of its own: everything it emits is an answer
@@ -360,14 +384,12 @@ let controller = LocalController::builder()
   inject calls should use `CounterIds::with_prefix` to keep its ids disjoint from the CSMS's.
 * **§3.4** — compression is negotiated separately on each leg, because they are two separate
   connections and a Local Controller must support it on both.
-* **§5.3** — and so is the ping/pong check, which the specification notes is point-to-point and
-  "makes a difference in an extended network topology with a Local Controller". A dropped
-  upstream would otherwise leave the station connected to a controller connected to nothing,
-  believing it is online and so *not queueing*. Set it with `keepalive(…)`.
+* **§5.3** — so is the ping/pong check: without it, a dropped upstream would leave the station
+  believing it is online, and so *not queueing*. Set it with `keepalive(…)`.
 * The OCPP-J text is relayed unchanged, so a [signed message](@/docs/security.md#signed-messages)
   still verifies at the far end.
-* The station edge is bounded like the CSMS's: `handshake_timeout` (15 s) and
-  `max_pending_handshakes` (512), and a malformed upgrade gets the
+* The station edge is bounded like the CSMS's: `max_connections` (1000), `handshake_timeout`
+  (15 s) and `max_pending_handshakes` (512), and a malformed upgrade gets the
   [same status](#why-a-connection-was-refused). Refusals are logged through `tracing`.
 
 ## Handlers
@@ -411,6 +433,8 @@ A `SEND` is dispatched to the same handler and whatever it returns is discarded 
 something it says so: an `Event::Repaired` on the session, carrying each member's JSON pointer
 and `RepairKind`. Responses that `Handle::call` decodes report the same way.
 
+To keep a reference to a handler you install, install an `Arc` of it: `Arc<H>` is a `Handler`.
+
 ### Watching a fleet
 
 `CsmsHandle::events()` is one stream for every station. Besides `Opened`, `Closed`,
@@ -422,7 +446,7 @@ use ocpp_kit::transport::{CsmsHandle, SessionEvent};
 
 # async fn watch(csms: CsmsHandle) {
 let mut events = csms.events();
-while let Ok(event) = events.recv().await {
+while let Some(event) = events.recv().await {
     match event {
         SessionEvent::Repaired { identity, action, repairs, .. } => {
             for repair in repairs {
@@ -432,10 +456,13 @@ while let Ok(event) = events.recv().await {
         }
         SessionEvent::Violation { identity, violation } => println!("{identity}: {violation:?}"),
         SessionEvent::RateLimited { identity } => println!("{identity} is over its rate"),
-        SessionEvent::Closed { identity, reason } => println!("{identity} left: {reason}"),
+        SessionEvent::Closed { identity, reason, .. } => println!("{identity} left: {reason}"),
         SessionEvent::Refused { remote, reason, .. } => println!("{remote} refused: {reason}"),
         _ => {}
     }
 }
 # }
 ```
+
+A subscriber that falls behind loses the oldest events and keeps receiving; `Events::missed` says
+how many.

@@ -28,9 +28,11 @@ use alloc::borrow::ToOwned;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
-
-use crate::types::Decimal;
+use core::cmp::Ordering;
 use core::fmt;
+
+use super::name;
+use crate::types::Decimal;
 
 /// Which attribute of a variable is meant.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -191,8 +193,9 @@ impl DataType {
     }
 }
 
-/// Identifies one component instance.
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Identifies one component instance. Names and instances compare without case, as Part 2
+/// defines them.
+#[derive(Clone, Debug, Default)]
 pub struct ComponentKey {
     /// Component name, e.g. `OCPPCommCtrlr`.
     pub name: String,
@@ -204,7 +207,23 @@ pub struct ComponentKey {
     pub connector: Option<u32>,
 }
 
+name::caseless!(ComponentKey, |key, state| {
+    name::hash(&key.name, state);
+    if let Some(instance) = &key.instance {
+        name::hash(instance, state);
+    }
+    (key.instance.is_some(), key.evse, key.connector).hash(state);
+});
+
 impl ComponentKey {
+    fn compare(&self, other: &Self) -> Ordering {
+        name::compare(&self.name, &other.name)
+            .then_with(|| {
+                name::compare_optional(self.instance.as_deref(), other.instance.as_deref())
+            })
+            .then_with(|| (self.evse, self.connector).cmp(&(other.evse, other.connector)))
+    }
+
     /// A component with no instance and no EVSE.
     #[must_use]
     pub fn new(name: impl Into<String>) -> Self {
@@ -241,11 +260,10 @@ impl ComponentKey {
     /// of that EVSE (B08.FR.22), and no instance is every instance or none (B08.FR.25).
     #[must_use]
     pub fn matches(&self, criterion: &ComponentKey) -> bool {
-        self.name == criterion.name
-            && criterion
-                .instance
-                .as_ref()
-                .is_none_or(|instance| self.instance.as_ref() == Some(instance))
+        let instance = criterion.instance.as_deref();
+        self.name.eq_ignore_ascii_case(&criterion.name)
+            && (instance.is_none()
+                || name::compare_optional(self.instance.as_deref(), instance).is_eq())
             && criterion.evse.is_none_or(|evse| self.evse == Some(evse))
             && criterion
                 .connector
@@ -275,8 +293,9 @@ impl fmt::Display for ComponentKey {
     }
 }
 
-/// Identifies one variable within a component.
-#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Identifies one variable within a component. Names and instances compare without case, as
+/// Part 2 defines them.
+#[derive(Clone, Debug, Default)]
 pub struct VariableKey {
     /// Variable name, e.g. `HeartbeatInterval`.
     pub name: String,
@@ -284,7 +303,21 @@ pub struct VariableKey {
     pub instance: Option<String>,
 }
 
+name::caseless!(VariableKey, |key, state| {
+    name::hash(&key.name, state);
+    if let Some(instance) = &key.instance {
+        name::hash(instance, state);
+    }
+    key.instance.is_some().hash(state);
+});
+
 impl VariableKey {
+    fn compare(&self, other: &Self) -> Ordering {
+        name::compare(&self.name, &other.name).then_with(|| {
+            name::compare_optional(self.instance.as_deref(), other.instance.as_deref())
+        })
+    }
+
     /// A variable with no instance.
     #[must_use]
     pub fn new(name: impl Into<String>) -> Self {
@@ -739,7 +772,9 @@ impl DeviceModel {
         // A00.FR.205: a passwordString of 16 to maxLimit characters. Anything else is
         // "incorrectly formatted" (B05.FR.07) — and would lock the station out at its next
         // connect.
-        if component.name == "SecurityCtrlr" && variable.name == "BasicAuthPassword" {
+        if component == ComponentKey::new("SecurityCtrlr")
+            && variable == VariableKey::new("BasicAuthPassword")
+        {
             let max = spec
                 .max_limit
                 .and_then(|max| max.trunc_to(0))
@@ -797,7 +832,7 @@ impl DeviceModel {
                 continue;
             }
             for (variable, spec) in variables {
-                if variable_filter.is_some_and(|name| name != variable.name) {
+                if variable_filter.is_some_and(|name| !name.eq_ignore_ascii_case(&variable.name)) {
                     continue;
                 }
                 let include = match base {
@@ -873,10 +908,16 @@ impl DeviceModel {
 /// from mutability would report the heartbeat interval and omit the one thing the CSMS asked
 /// for.
 fn is_summary_variable(name: &str) -> bool {
-    matches!(
-        name,
-        "AvailabilityState" | "Active" | "Problem" | "Tripped" | "Overload" | "Fallback"
-    )
+    [
+        "AvailabilityState",
+        "Active",
+        "Problem",
+        "Tripped",
+        "Overload",
+        "Fallback",
+    ]
+    .iter()
+    .any(|summary| summary.eq_ignore_ascii_case(name))
 }
 
 /// The standard controllers and the variables a Core-profile station must expose.
@@ -951,7 +992,7 @@ fn defaults() -> Vec<(ComponentKey, VariableSpec)> {
         ),
         (
             ComponentKey::new("OCPPCommCtrlr"),
-            VariableSpec::new("NetworkConfigurationPriority", Str)
+            VariableSpec::new("NetworkConfigurationPriority", DataType::SequenceList)
                 .mutability(Mutability::ReadWrite)
                 .value("0"),
         ),
@@ -1024,6 +1065,12 @@ fn defaults() -> Vec<(ComponentKey, VariableSpec)> {
             VariableSpec::new("AuthorizeRemoteStart", Boolean)
                 .mutability(Mutability::ReadWrite)
                 .value("false"),
+        ),
+        (
+            ComponentKey::new("AuthCtrlr"),
+            VariableSpec::new("LocalAuthorizeOffline", Boolean)
+                .mutability(Mutability::ReadWrite)
+                .value("true"),
         ),
         (
             ComponentKey::new("AuthCtrlr"),
@@ -1465,5 +1512,66 @@ mod tests {
             total,
             model.report(ReportBase::FullInventory, None, None).len()
         );
+    }
+
+    /// `ComponentType.name` and `VariableType.name` are case insensitive; the station answers
+    /// with its own spelling.
+    #[test]
+    fn names_are_found_in_any_case() {
+        let mut model = DeviceModel::with_defaults();
+        assert_eq!(
+            model.set(
+                "ocppcommctrlr",
+                "HEARTBEATINTERVAL",
+                Attribute::Actual,
+                "600"
+            ),
+            SetStatus::Accepted
+        );
+        assert_eq!(
+            model.get("OCPPCommCtrlr", "HeartbeatInterval", Attribute::Actual),
+            Ok("600".into())
+        );
+        let report = model.report(
+            ReportBase::FullInventory,
+            Some("OCPPCOMMCTRLR"),
+            Some("heartbeatinterval"),
+        );
+        assert_eq!(report.len(), 1);
+        assert_eq!(report[0].variable.name, "HeartbeatInterval");
+        // Another spelling is not a way around the rules for a password.
+        model.declare(
+            "SecurityCtrlr",
+            VariableSpec::new("BasicAuthPassword", DataType::String)
+                .mutability(Mutability::WriteOnly)
+                .supports(Attribute::Actual),
+        );
+        assert_eq!(
+            model.set(
+                "securityctrlr",
+                "basicauthpassword",
+                Attribute::Actual,
+                "short"
+            ),
+            SetStatus::Rejected
+        );
+    }
+
+    /// Part 2 §2.3.5 and §2.1.6.
+    #[test]
+    fn the_required_variables_have_their_types() {
+        let model = DeviceModel::with_defaults();
+        for (component, variable, data_type) in [
+            ("AuthCtrlr", "LocalAuthorizeOffline", DataType::Boolean),
+            (
+                "OCPPCommCtrlr",
+                "NetworkConfigurationPriority",
+                DataType::SequenceList,
+            ),
+        ] {
+            let report = model.report(ReportBase::FullInventory, Some(component), Some(variable));
+            assert_eq!(report.len(), 1, "{variable}");
+            assert_eq!(report[0].data_type, data_type, "{variable}");
+        }
     }
 }

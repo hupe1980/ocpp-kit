@@ -346,7 +346,7 @@ impl Validate for CancelReservationResponse {
 impl Sealed for CancelReservationResponse {}
 impl Response for CancelReservationResponse {}
 
-/// Spec: OCPP 1.6 · Security (Whitepaper ed. 2) · CSMS → Charging Station · CALL.
+/// Spec: OCPP 1.6 · Security (Whitepaper ed. 4) · CSMS → Charging Station · CALL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CertificateSignedRequest {
     /// The `certificateChain` member.
@@ -389,7 +389,7 @@ impl Request for CertificateSignedRequest {
 
 impl Confirmed for CertificateSignedRequest {}
 
-/// Spec: OCPP 1.6 · Security (Whitepaper ed. 2) · CSMS → Charging Station · CALL.
+/// Spec: OCPP 1.6 · Security (Whitepaper ed. 4) · CSMS → Charging Station · CALL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CertificateSignedResponse {
     /// The `status` member.
@@ -806,7 +806,7 @@ impl Validate for DataTransferResponse {
 impl Sealed for DataTransferResponse {}
 impl Response for DataTransferResponse {}
 
-/// Spec: OCPP 1.6 · Security (Whitepaper ed. 2) · CSMS → Charging Station · CALL.
+/// Spec: OCPP 1.6 · Security (Whitepaper ed. 4) · CSMS → Charging Station · CALL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DeleteCertificateRequest {
     /// The `certificateHashData` member.
@@ -843,7 +843,7 @@ impl Request for DeleteCertificateRequest {
 
 impl Confirmed for DeleteCertificateRequest {}
 
-/// Spec: OCPP 1.6 · Security (Whitepaper ed. 2) · CSMS → Charging Station · CALL.
+/// Spec: OCPP 1.6 · Security (Whitepaper ed. 4) · CSMS → Charging Station · CALL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DeleteCertificateResponse {
     /// The `status` member.
@@ -922,7 +922,7 @@ impl Validate for DiagnosticsStatusNotificationResponse {
 impl Sealed for DiagnosticsStatusNotificationResponse {}
 impl Response for DiagnosticsStatusNotificationResponse {}
 
-/// Spec: OCPP 1.6 · Security (Whitepaper ed. 2) · CSMS → Charging Station · CALL.
+/// Spec: OCPP 1.6 · Security (Whitepaper ed. 4) · CSMS → Charging Station · CALL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExtendedTriggerMessageRequest {
     /// The `requestedMessage` member.
@@ -972,7 +972,7 @@ impl Request for ExtendedTriggerMessageRequest {
 
 impl Confirmed for ExtendedTriggerMessageRequest {}
 
-/// Spec: OCPP 1.6 · Security (Whitepaper ed. 2) · CSMS → Charging Station · CALL.
+/// Spec: OCPP 1.6 · Security (Whitepaper ed. 4) · CSMS → Charging Station · CALL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExtendedTriggerMessageResponse {
     /// The `status` member.
@@ -1399,7 +1399,7 @@ impl Validate for GetDiagnosticsResponse {
 impl Sealed for GetDiagnosticsResponse {}
 impl Response for GetDiagnosticsResponse {}
 
-/// Spec: OCPP 1.6 · Security (Whitepaper ed. 2) · CSMS → Charging Station · CALL.
+/// Spec: OCPP 1.6 · Security (Whitepaper ed. 4) · CSMS → Charging Station · CALL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GetInstalledCertificateIdsRequest {
     /// The `certificateType` member.
@@ -1434,7 +1434,7 @@ impl Request for GetInstalledCertificateIdsRequest {
 
 impl Confirmed for GetInstalledCertificateIdsRequest {}
 
-/// Spec: OCPP 1.6 · Security (Whitepaper ed. 2) · CSMS → Charging Station · CALL.
+/// Spec: OCPP 1.6 · Security (Whitepaper ed. 4) · CSMS → Charging Station · CALL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GetInstalledCertificateIdsResponse {
     /// The `status` member.
@@ -1534,7 +1534,7 @@ impl Validate for GetLocalListVersionResponse {
 impl Sealed for GetLocalListVersionResponse {}
 impl Response for GetLocalListVersionResponse {}
 
-/// Spec: OCPP 1.6 · Security (Whitepaper ed. 2) · CSMS → Charging Station · CALL.
+/// Spec: OCPP 1.6 · Security (Whitepaper ed. 4) · CSMS → Charging Station · CALL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GetLogRequest {
     /// The `log` member.
@@ -1607,7 +1607,7 @@ impl Request for GetLogRequest {
 
 impl Confirmed for GetLogRequest {}
 
-/// Spec: OCPP 1.6 · Security (Whitepaper ed. 2) · CSMS → Charging Station · CALL.
+/// Spec: OCPP 1.6 · Security (Whitepaper ed. 4) · CSMS → Charging Station · CALL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GetLogResponse {
     /// The `status` member.
@@ -1703,7 +1703,7 @@ impl Validate for HeartbeatResponse {
 impl Sealed for HeartbeatResponse {}
 impl Response for HeartbeatResponse {}
 
-/// Spec: OCPP 1.6 · Security (Whitepaper ed. 2) · CSMS → Charging Station · CALL.
+/// Spec: OCPP 1.6 · Security (Whitepaper ed. 4) · CSMS → Charging Station · CALL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InstallCertificateRequest {
     /// The `certificateType` member.
@@ -1746,7 +1746,7 @@ impl Request for InstallCertificateRequest {
 
 impl Confirmed for InstallCertificateRequest {}
 
-/// Spec: OCPP 1.6 · Security (Whitepaper ed. 2) · CSMS → Charging Station · CALL.
+/// Spec: OCPP 1.6 · Security (Whitepaper ed. 4) · CSMS → Charging Station · CALL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct InstallCertificateResponse {
     /// The `status` member.
@@ -1772,7 +1772,7 @@ impl Validate for InstallCertificateResponse {
 impl Sealed for InstallCertificateResponse {}
 impl Response for InstallCertificateResponse {}
 
-/// Spec: OCPP 1.6 · Security (Whitepaper ed. 2) · Charging Station → CSMS · CALL.
+/// Spec: OCPP 1.6 · Security (Whitepaper ed. 4) · Charging Station → CSMS · CALL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LogStatusNotificationRequest {
     /// The `status` member.
@@ -1821,7 +1821,7 @@ impl Request for LogStatusNotificationRequest {
 
 impl Confirmed for LogStatusNotificationRequest {}
 
-/// Spec: OCPP 1.6 · Security (Whitepaper ed. 2) · Charging Station → CSMS · CALL.
+/// Spec: OCPP 1.6 · Security (Whitepaper ed. 4) · Charging Station → CSMS · CALL.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LogStatusNotificationResponse {}
 
@@ -2223,7 +2223,7 @@ impl Validate for ResetResponse {
 impl Sealed for ResetResponse {}
 impl Response for ResetResponse {}
 
-/// Spec: OCPP 1.6 · Security (Whitepaper ed. 2) · Charging Station → CSMS · CALL.
+/// Spec: OCPP 1.6 · Security (Whitepaper ed. 4) · Charging Station → CSMS · CALL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SecurityEventNotificationRequest {
     /// The `type` member.
@@ -2279,7 +2279,7 @@ impl Request for SecurityEventNotificationRequest {
 
 impl Confirmed for SecurityEventNotificationRequest {}
 
-/// Spec: OCPP 1.6 · Security (Whitepaper ed. 2) · Charging Station → CSMS · CALL.
+/// Spec: OCPP 1.6 · Security (Whitepaper ed. 4) · Charging Station → CSMS · CALL.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SecurityEventNotificationResponse {}
 
@@ -2453,7 +2453,7 @@ impl Validate for SetChargingProfileResponse {
 impl Sealed for SetChargingProfileResponse {}
 impl Response for SetChargingProfileResponse {}
 
-/// Spec: OCPP 1.6 · Security (Whitepaper ed. 2) · Charging Station → CSMS · CALL.
+/// Spec: OCPP 1.6 · Security (Whitepaper ed. 4) · Charging Station → CSMS · CALL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SignCertificateRequest {
     /// The `csr` member.
@@ -2487,7 +2487,7 @@ impl Request for SignCertificateRequest {
 
 impl Confirmed for SignCertificateRequest {}
 
-/// Spec: OCPP 1.6 · Security (Whitepaper ed. 2) · Charging Station → CSMS · CALL.
+/// Spec: OCPP 1.6 · Security (Whitepaper ed. 4) · Charging Station → CSMS · CALL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SignCertificateResponse {
     /// The `status` member.
@@ -2513,7 +2513,7 @@ impl Validate for SignCertificateResponse {
 impl Sealed for SignCertificateResponse {}
 impl Response for SignCertificateResponse {}
 
-/// Spec: OCPP 1.6 · Security (Whitepaper ed. 2) · Charging Station → CSMS · CALL.
+/// Spec: OCPP 1.6 · Security (Whitepaper ed. 4) · Charging Station → CSMS · CALL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SignedFirmwareStatusNotificationRequest {
     /// The `status` member.
@@ -2562,7 +2562,7 @@ impl Request for SignedFirmwareStatusNotificationRequest {
 
 impl Confirmed for SignedFirmwareStatusNotificationRequest {}
 
-/// Spec: OCPP 1.6 · Security (Whitepaper ed. 2) · Charging Station → CSMS · CALL.
+/// Spec: OCPP 1.6 · Security (Whitepaper ed. 4) · Charging Station → CSMS · CALL.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SignedFirmwareStatusNotificationResponse {}
 
@@ -2581,7 +2581,7 @@ impl Validate for SignedFirmwareStatusNotificationResponse {
 impl Sealed for SignedFirmwareStatusNotificationResponse {}
 impl Response for SignedFirmwareStatusNotificationResponse {}
 
-/// Spec: OCPP 1.6 · Security (Whitepaper ed. 2) · CSMS → Charging Station · CALL.
+/// Spec: OCPP 1.6 · Security (Whitepaper ed. 4) · CSMS → Charging Station · CALL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SignedUpdateFirmwareRequest {
     /// The `requestId` member.
@@ -2647,7 +2647,7 @@ impl Request for SignedUpdateFirmwareRequest {
 
 impl Confirmed for SignedUpdateFirmwareRequest {}
 
-/// Spec: OCPP 1.6 · Security (Whitepaper ed. 2) · CSMS → Charging Station · CALL.
+/// Spec: OCPP 1.6 · Security (Whitepaper ed. 4) · CSMS → Charging Station · CALL.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SignedUpdateFirmwareResponse {
     /// The `status` member.

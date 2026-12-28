@@ -1,0 +1,37 @@
+# Rendered twice by `templates/index.html`: as HTML and as FAQPage structured data.
+
+[[faq]]
+question = "Which OCPP versions does ocpp-kit support?"
+answer = "OCPP 1.6J, 2.0.1 and 2.1, over JSON and WebSocket (OCPP-J). All 39, 64 and 91 actions are typed Rust structs generated from the official OCA JSON schemas. SOAP (OCPP-S) is not supported."
+
+[[faq]]
+question = "Can I build a charging station or a CSMS in Rust with it?"
+answer = "Yes. The tokio feature provides Station, Csms and LocalController transports with subprotocol negotiation, security profiles 0 to 3, reconnect back-off, network failover and a durable offline queue."
+
+[[faq]]
+question = "Does ocpp-kit run on embedded devices or WebAssembly?"
+answer = "Messages, framing, the sans-I/O protocol engine and the domain blocks need only no_std and alloc. CI checks them on thumbv7em-none-eabihf and wasm32-unknown-unknown."
+
+[[faq]]
+question = "Which TLS and security profiles are supported?"
+answer = "Security profiles 0 (1.6 only) to 3, using rustls with TLS 1.2 and 1.3. Profiles 2 and 3 can share one CSMS listener. TLS 1.3 offers the post-quantum hybrid X25519MLKEM768 first. The TLS_RSA key exchange suites are not available, because rustls omits them; ECDHE suites are."
+
+[[faq]]
+question = "Does ocpp-kit support P-384 certificates (OCA-SecAdv-2026-001)?"
+answer = "Yes. The Open Charge Alliance recommends P-384 instead of P-256. By default ocpp-kit accepts both; p384_only() on ClientTls or ServerTls limits the key exchange, the handshake signature and every certificate to P-384. CI runs security profiles 2 and 3 this way."
+
+[[faq]]
+question = "How does a charging station renew its certificate over OCPP?"
+answer = "The station sends SignCertificate and receives CertificateSigned. ClientTls::renew then switches the running station to the new certificate: it reconnects, keeps its offline queue, and falls back to the old certificate if the CSMS does not accept the new one. The application generates the key and the CSR."
+
+[[faq]]
+question = "Can an ocpp-kit CSMS run behind a reverse proxy?"
+answer = "Yes. The CSMS and the Local Controller refuse every WebSocket upgrade that RFC 6455 and RFC 9112 refuse, including the header forms a proxy could read differently (request smuggling), and report the broken rule as a typed UpgradeDefect. Handshakes are bounded by a timeout and a limit on pending connections."
+
+[[faq]]
+question = "How do I test an OCPP implementation with it?"
+answer = "The testkit feature provides MockCsms and MockStation for loopback tests, a simulated Ev and Wallbox on a virtual clock, and a seeded generator of schema-valid and hostile messages. The ocpp CLI validates payloads, generates them and replays captures."
+
+[[faq]]
+question = "Can I generate OCPP test messages or fuzz an OCPP implementation?"
+answer = "Yes. testkit::Gen produces a schema-valid request or response for every action of OCPP 1.6, 2.0.1 and 2.1 from a seed, and one mutation away from valid together with the CALLERROR a strict decoder answers. ocpp generate prints the same as JSON lines, so a CSMS or station in any language can be tested with it."

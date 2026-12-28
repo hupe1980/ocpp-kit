@@ -30,7 +30,8 @@ A member the schema leaves untyped, such as DataTransfer's `data` in 2.0.1 and 2
 
 ## Timestamps
 
-`types::DateTime` parses RFC 3339 timestamps with an explicit offset and serializes them in UTC.
+`types::DateTime` parses RFC 3339 timestamps with an explicit offset and serializes them in UTC,
+with millisecond resolution: finer digits are dropped.
 `as_unix_nanos()` returns signed nanoseconds since the Unix epoch. `from_unix_nanos(n)` returns
 `None` for an out-of-range value.
 
@@ -38,8 +39,8 @@ A member the schema leaves untyped, such as DataTransfer's `data` in 2.0.1 and 2
 use ocpp_kit::types::DateTime;
 
 let time = DateTime::parse("1970-01-01T00:59:59.999999999+01:00").unwrap();
-assert_eq!(time.as_unix_nanos(), -1);
-assert_eq!(DateTime::from_unix_nanos(-1), Some(time));
+assert_eq!(time.as_unix_nanos(), -1_000_000);
+assert_eq!(DateTime::from_unix_nanos(-1_000_000), Some(time));
 ```
 
 ## Numbers

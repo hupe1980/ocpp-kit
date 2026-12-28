@@ -86,11 +86,13 @@ fn doctest_site() -> Result<()> {
         bail!("`cargo build --features full` failed");
     }
 
-    let rlib = root.join("target/debug/libocpp_kit.rlib");
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map_or_else(|| root.join("target"), |dir| root.join(dir));
+    let rlib = target.join("debug/libocpp_kit.rlib");
     if !rlib.exists() {
         bail!("{} is missing after a successful build", rlib.display());
     }
-    let deps = dependency_dirs(&root.join("target/debug"))?;
+    let deps = dependency_dirs(&target.join("debug"))?;
 
     let mut pages: Vec<PathBuf> = Vec::new();
     collect_markdown(&root.join("site/content"), &mut pages)?;

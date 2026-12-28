@@ -495,6 +495,9 @@ pub enum V2xError {
         /// The update's.
         to: Mode,
     },
+    /// The profile sets this field and the update does not. An update only carries new values, so
+    /// a station could keep the old one; send a new profile.
+    FieldDropped(&'static str),
     /// A number that does not fit the wire's integer.
     OutOfRange(&'static str),
 }
@@ -529,6 +532,9 @@ impl fmt::Display for V2xError {
                 f,
                 "an update cannot change {from} into {to}; send a new profile"
             ),
+            Self::FieldDropped(field) => {
+                write!(f, "an update cannot remove {field}; send a new profile")
+            }
             Self::OutOfRange(field) => write!(f, "{field} does not fit the wire's integer"),
         }
     }
@@ -807,7 +813,7 @@ impl DynamicSetpoint {
     /// # Errors
     ///
     /// [`V2xError::ModeChanged`]: an update carries no `operationMode`, so changing the mode
-    /// needs a new profile.
+    /// needs a new profile. [`V2xError::FieldDropped`]: so does removing a limit.
     pub fn update(
         &mut self,
         next: Operation,
@@ -817,6 +823,18 @@ impl DynamicSetpoint {
                 from: self.operation.mode,
                 to: next.mode,
             });
+        }
+        let now = self.operation;
+        for (field, dropped) in [
+            ("limit", now.limit.is_some() && next.limit.is_none()),
+            (
+                "dischargeLimit",
+                now.discharge_limit.is_some() && next.discharge_limit.is_none(),
+            ),
+        ] {
+            if dropped {
+                return Err(V2xError::FieldDropped(field));
+            }
         }
         self.operation = next;
         Ok(v2_1::UpdateDynamicScheduleRequest::new(
@@ -1163,6 +1181,12 @@ mod tests {
                 from: Mode::CentralSetpoint,
                 to: Mode::Idle
             })
+        );
+        // K28.FR.06 applies "the values from" the update; one that is missing stays as it was.
+        let without_limits = Operation::central_setpoint(Setpoint::charge(w(2000)).unwrap());
+        assert_eq!(
+            follow.update(without_limits),
+            Err(V2xError::FieldDropped("limit"))
         );
         let pull = follow.pull_response();
         assert_eq!(pull.status, v2_1::ChargingProfileStatus::Accepted);

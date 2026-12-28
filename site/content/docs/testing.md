@@ -1,10 +1,8 @@
 +++
 title = "Testing and conformance"
-description = "9288 schema-generated round trips, simulated-time protocol rule tests, randomised properties, six fuzz targets run in CI, a seeded message generator, and WebSocket interop against an independent implementation."
+description = "How ocpp-kit is tested: schema-generated round trips, simulated-time rule tests, properties and fuzzing — and the testkit for testing your own station or CSMS."
 weight = 120
 +++
-
-Correctness claims are worth what their evidence is worth. Here is the evidence.
 
 ## Schema conformance — the types cannot drift
 
@@ -23,19 +21,15 @@ OCPP 2.0.1: 3072 payload round trips checked
 OCPP 2.1: 4344 payload round trips checked
 ```
 
-This is what catches the mistakes hand-written OCPP libraries actually make: a member typed as
-optional that is required, a missing enumeration value, a dropped field, a constraint that was
-widened. The generator is deterministic, so a failure always reproduces from its seed. The
-round trip runs in `pedantic` mode, so a member the Rust types do not model shows up as an
-unknown field rather than being silently ignored.
+It catches a required member typed as optional, a missing enumeration value, a dropped field and a
+widened constraint. A failure reproduces from its seed. The round trip runs in `pedantic` mode, so
+a member the Rust types do not model is an error.
 
 ## Error classification — pinned, not assumed
 
 `tests/decode_classification.rs` asserts the mapping from every kind of bad payload to the OCPP
-error code the specification names, and to the JSON pointer of the offending member. `serde`'s
-messages are the only structured signal a derived `Deserialize` gives us, so the mapping
-depends on their wording — which is exactly why it is pinned by tests. A `serde` change that
-altered them fails CI rather than silently downgrading every error to `FormatViolation`.
+error code the specification names, and to the JSON pointer of the offending member. The mapping
+depends on the wording of `serde`'s messages, so a `serde` change that alters them fails CI.
 
 ## Protocol rules — simulated time
 
@@ -54,7 +48,7 @@ a_csms_answers_an_unsolicited_call_from_a_pending_station_with_security_error_b0
 transaction_messages_are_retried_on_the_linear_schedule_and_then_skipped
 transaction_messages_survive_a_disconnection_and_replay_in_order
 a_durable_store_replays_what_a_power_cut_interrupted
-an_unknown_message_type_is_ignored_on_21_and_answered_on_201
+an_unknown_message_type_is_ignored_on_21_and_on_201
 ```
 
 A 90-second boot back-off and a three-attempt retry schedule spanning five minutes both run in
@@ -62,29 +56,24 @@ microseconds, because time is an input.
 
 ## Properties — hundreds of random scenarios
 
-`tests/properties.rs` checks the claims a hand-picked example cannot establish, over hundreds
-of pseudo-random scenarios from a deterministic generator:
+`tests/properties.rs` checks, over hundreds of pseudo-random scenarios from a deterministic
+generator, that:
 
-* a transaction message is never **lost or reordered**, however the link flaps — the property
-  that found a real bug, where a message waiting out its retry interval could be overtaken by a
-  later one, in violation of 1.6 §3.7;
+* a transaction message is never **lost or reordered**, however the link flaps (1.6 §3.7);
 * every call reaches **exactly one** terminal outcome, or is still legitimately queued;
 * the CSMS ledger reaches the **same state** whatever order events arrive in, and always
   recognises a repeat;
 * a gap is reported **exactly** when a sequence number is missing;
 * a composite schedule agrees with the stacking rules **evaluated directly**, and never
-  contains two consecutive steps with the same limit — compared exactly, not within a
-  tolerance, because the limits are exact decimals and a tolerance would hide a real defect.
+  contains two consecutive steps with the same limit, compared exactly.
 
 `tests/domain_events.rs` holds the version-agnostic model to the same standard: for every
 action of every version it generates a schema-valid request, runs it through the funnel, and
 asserts that it maps to a modelled event exactly when `COVERED_ACTIONS` says it does — 77
-station-originated actions, so an action the generator adds cannot go unmodelled unnoticed.
+station-originated actions.
 
-`tests/schema_conformance.rs` adds one claim a value comparison cannot make: a JSON number goes
-back out spelled exactly as it arrived. `2935.600` is not `2935.6` — it is a meter stating
-three decimals of resolution — and the round trip through the typed layer preserves the token,
-not merely the value.
+`tests/schema_conformance.rs` also checks that a JSON number goes back out spelled as it arrived:
+`2935.600` states three decimals of resolution, and stays `2935.600`.
 
 ## The WebSocket layer — against a reference implementation
 
@@ -104,7 +93,11 @@ negotiation failure when there is no common version, and a Local Controller inte
 
 `tests/rpc_framing.rs` covers framing in both directions: parse, re-serialize, the
 version-specific error spellings, the `"-1"` rule, `SEND` and `CALLRESULTERROR` being 2.1-only,
-and the 2.0.1-versus-2.1 difference in what an unknown message type deserves.
+and unknown message types being ignored on every version.
+
+`tests/transport_resilience.rs` covers what goes wrong between two peers: silent servers, slow
+readers, racing connections of one identity, and calls made while offline. `tests/p384.rs` runs
+security profiles 2 and 3 on P-384 alone, and installs, signs and renews a certificate over OCPP.
 
 ## Fuzzing
 
@@ -139,16 +132,17 @@ reaches a handler, and comes back as the right type.
 
 ```console
 $ cargo xtask coverage --profile all
-Certification profiles (OCPP 2.0.1 Part 5)                actions  requirements
+Certification profiles (OCPP 2.0.1 Part 5)
 
-  [x] Core                                     34/34         34/612
-  [x] Advanced Security                          3/3          9/142
-  [x] Local Authorization List Management        3/3           2/26
-  [x] Smart Charging                             8/8           0/76
-  [x] Advanced Device Management                 8/8           0/94
-  [x] Advanced User Interface                    5/5           0/69
-  [x] Reservation                                3/3           0/28
-  [x] ISO 15118 support                        12/12          0/215
+                                             actions   requirements
+  [x] Core                                     34/34         59/640
+  [x] Advanced Security                          3/3         23/149
+  [x] Local Authorization List Management        3/3           9/30
+  [x] Smart Charging                             8/8          25/78
+  [x] Advanced Device Management                 8/8          3/101
+  [x] Advanced User Interface                    5/5           0/73
+  [x] Reservation                                3/3           0/34
+  [x] ISO 15118 support                        12/12         33/235
 
   76/76 action(s) driven by a scenario test
 ```
@@ -160,16 +154,12 @@ many the source or a test cites. `cargo xtask coverage` fails if a cited id (`E0
 one Part 2 defines — the ids are extracted from the specification and committed, so a typo is
 a build failure, not coverage.
 
-It is still a coverage *signal*, not a certification — that is a test-lab activity against the
-OCA test tool (OCTT), which needs the tool, a licence and a running system. What this crate
-provides is the traceability that makes it tractable: every action carries its functional block,
-every cited requirement id is checked to exist, and the engine's rules are individually
-testable.
+This is a coverage signal, not a certification, which is a test-lab activity against the OCA test
+tool (OCTT).
 
 ## Testing *your* code — the `testkit` feature
 
-Everything above is how this crate proves itself. `ocpp-kit` with `features = ["testkit"]` in
-your `[dev-dependencies]` gives you the tools it built to do that.
+Add `ocpp-kit` with `features = ["testkit"]` to your `[dev-dependencies]`.
 
 **A simulated driver.** `Sim` is the engine plus the clock a real driver would own, so a test
 reads as a transcript and every timing rule runs in microseconds.
@@ -200,9 +190,6 @@ assert_eq!(sim.failures().len(), 1);
 `requests()`, `outcomes()`, `failures()`, `violations()`, `timers()`. Use it directly when
 something other than `Sim` drives the engine.
 
-The protocol-rule tests in this repository are written against these types, so they cannot
-drift into a parallel API.
-
 **Mock peers.** A working CSMS or Charging Station on a loopback port, in one line, that
 records what it was asked for.
 
@@ -220,7 +207,8 @@ assert!(csms.wait_for("BootNotification", Duration::from_secs(5)).await);
 # Ok(()) }
 ```
 
-`MockCsms::builder().answer(…)` replaces the canned responses, which is how the failure paths
+The canned responses are valid for the version the peer negotiated.
+`MockCsms::builder().answer(…)` replaces them, which is how the failure paths
 get exercised: return `Err(CallError::…)` and the mock answers a `CALLERROR`.
 
 **A vehicle, and a wallbox to plug it into.** A controller — an energy manager, a CSMS doing
@@ -318,25 +306,15 @@ says which. `ocpp generate --hostile` prints the same thing as JSON lines.
 
 ### What is deliberately not in it
 
-There is **no JSON Schema validator**. The test suite has one, and checks every type and every
-generated payload against the schemas with it; once that passes, a payload built from the
-generated types is schema-conformant by construction. Shipping a schema engine, and two
-megabytes of embedded schemas with it, so downstream code could re-derive a guarantee the type
-system already gives it would cost a lot to answer a question nobody has. `verdict` answers the
-one that matters at run time: what does a strict decoder make of these bytes?
-
-There is no scenario file format either. With `Sim`, a transcript is a handful of statements
-in a `#[test]` — which every tool already understands, and no
-one has to learn.
+There is **no JSON Schema validator**: the test suite checks every type against the schemas, and
+`verdict` says what a strict decoder makes of a payload. There is no scenario file format either:
+with `Sim`, a transcript is a handful of statements in a `#[test]`.
 
 ## Platforms and generated code
 
-CI checks `cargo check --no-default-features --target thumbv7em-none-eabihf`, so the `no_std`
-claim is a build failure away from being noticed rather than a README assertion. And
-`cargo xtask ci` runs what CI runs — the commands are read out of
-`.github/workflows/ci.yml` rather than restated, so a local run cannot drift from the real
-one. `--all` includes the steps needing `cargo-hack`, `zola`, `cargo-fuzz` and the cross
-targets.
+CI builds the crate with `--no-default-features` for `thumbv7em-none-eabihf`, and for
+`wasm32-unknown-unknown`. `cargo xtask ci` runs the commands of `.github/workflows/ci.yml` locally;
+`--all` includes the steps needing `cargo-hack`, `zola`, `cargo-fuzz` and the cross targets.
 
 `cargo xtask codegen --check` regenerates from the schemas and fails if the committed output
-differs, so a schema update is always a visible, reviewable diff.
+differs.

@@ -5,10 +5,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::time::Duration;
 
-use super::{
-    CONVERSION_SCALE, DEFAULT_PHASES, Period, Profile, ProfileKind, Purpose, RateUnit, Schedule,
-    Supply,
-};
+use super::{DEFAULT_PHASES, Period, Profile, ProfileKind, Purpose, RateUnit, Schedule, Supply};
 use crate::types::{DateTime, Decimal};
 
 /// A cost larger than any real one, for a merge whose arithmetic overflowed.
@@ -249,8 +246,8 @@ impl std::error::Error for PlanError {}
 /// over block K, and two of them are easy to get backwards:
 ///
 /// * **A ceiling must stay a ceiling.** Converting watts to amperes divides by `voltage ×
-///   phases`, which has no exact decimal answer; rounding half-to-even rounds *up* half the time,
-///   and a profile 1 mA above the plan is a profile above the plan. Here W → A rounds down.
+///   phases`, which has no exact decimal answer, and a profile 1 mA above the plan is a profile
+///   above the plan. W → A rounds down.
 /// * **Too many slots for the station** (`SmartChargingCtrlr.PeriodsPerSchedule`, 1.6
 ///   `ChargingScheduleMaxPeriods`) are merged, never truncated: after a profile's last period
 ///   the station falls back to whatever applied before, which may be higher than the plan. Two
@@ -298,7 +295,6 @@ impl std::error::Error for PlanError {}
 /// assert!(!planned.coarsened);
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChargingPlan {
     start: DateTime,
@@ -430,7 +426,8 @@ impl ChargingPlan {
                 RateUnit::W
             };
             let phases = ceiling.phases.map(i32::from);
-            let limit = convert_down(supply, ceiling.limit, ceiling.unit, unit, phases)
+            let limit = supply
+                .convert(ceiling.limit, ceiling.unit, unit, phases)
                 .ok_or(PlanError::Unconvertible { slot: index })?;
             steps.push(Step {
                 start: self.slot_start(index),
@@ -445,7 +442,8 @@ impl ChargingPlan {
         let unit = steps[0].unit;
         for (index, step) in steps.iter_mut().enumerate() {
             if step.unit != unit {
-                step.limit = convert_down(supply, step.limit, step.unit, unit, step.phases)
+                step.limit = supply
+                    .convert(step.limit, step.unit, unit, step.phases)
                     .ok_or(PlanError::Unconvertible { slot: index })?;
                 step.unit = unit;
             }
@@ -487,27 +485,6 @@ struct Step {
     limit: Decimal,
     unit: RateUnit,
     phases: Option<i32>,
-}
-
-/// Converts a ceiling so that the result is never above it: W → A rounds down to a milliampere.
-fn convert_down(
-    supply: Supply,
-    limit: Decimal,
-    from: RateUnit,
-    to: RateUnit,
-    phases: Option<i32>,
-) -> Option<Decimal> {
-    let converted = supply.convert(limit, from, to, phases)?;
-    if from != RateUnit::W || to != RateUnit::A {
-        return Some(converted);
-    }
-    // `convert` rounds half to even; step down one milliampere if that rounded up.
-    let back = supply.convert(converted, RateUnit::A, RateUnit::W, phases)?;
-    if back > limit {
-        converted.checked_sub(Decimal::new(1, CONVERSION_SCALE))
-    } else {
-        Some(converted)
-    }
 }
 
 /// One period per run of equal (limit, phases) slots.
@@ -623,7 +600,7 @@ mod tests {
             .to_profile(1, 1, target(), &amperes_only, Supply::default())
             .unwrap();
         let period = planned.profile.schedules[0].periods[0];
-        // 7400 / 690 = 10.724637…: half to even gives 10.725, which is above the plan.
+        // 7400 / 690 = 10.724637…: 10.725 would be above the plan.
         assert_eq!(period.limit, Decimal::from_literal("10.724"));
         assert_eq!(planned.profile.schedules[0].rate_unit, RateUnit::A);
         assert_eq!(period.number_phases, Some(3));

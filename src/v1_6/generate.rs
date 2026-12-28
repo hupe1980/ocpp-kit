@@ -352,7 +352,7 @@ impl Generate for ChargingSchedule {
             start_schedule: g.option(Gen::datetime),
             charging_rate_unit: Generate::generate(g),
             charging_schedule_period: g.list(None, None, Generate::generate),
-            min_charging_rate: g.option(|g| g.decimal(None, None)),
+            min_charging_rate: g.option(|g| g.multiple_of(crate::types::Decimal::new(1, 1))),
         }
     }
 }
@@ -361,7 +361,7 @@ impl Generate for ChargingSchedulePeriod {
     fn generate(g: &mut Gen) -> Self {
         Self {
             start_period: g.int(None, None),
-            limit: g.decimal(None, None),
+            limit: g.multiple_of(crate::types::Decimal::new(1, 1)),
             number_phases: g.option(|g| g.int(None, None)),
         }
     }

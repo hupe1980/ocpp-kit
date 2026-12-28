@@ -142,11 +142,12 @@ station CS-0001 connecting from 127.0.0.1:54119 (security profile 1)
 + CS-0001 (OCPP 2.1)
 
 $ ocpp station --url ws://127.0.0.1:9000/ocpp --identity CS-0001
-boot: Accepted, interval 300s
+boot (OCPP 2.1): {"currentTime":"2026-01-05T09:30:00Z","interval":300,"status":"Accepted"}
 ```
 
-Both refuse every action they are asked for, which is the point: they exist to check
-connectivity, negotiation and authentication, not to pretend to implement the protocol.
+The CSMS accepts `BootNotification`, answers `Heartbeat`, and acknowledges every action whose
+response may be empty. Both answer everything else `NotSupported`, which is the point: they exist
+to check connectivity, negotiation and authentication, not to pretend to implement the protocol.
 
 An unknown option is an error, as is one given without its value — a mistyped `--pedantic`
 would otherwise report a payload as valid under rules you asked not to use.

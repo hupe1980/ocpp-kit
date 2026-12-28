@@ -2,9 +2,8 @@
 //! the requirement ids the source and the tests cite.
 //!
 //! Part 2 states every normative rule as a row of a "<use case> - Requirements" table, keyed by
-//! an id such as `E01.FR.08`. `cargo xtask coverage` used to count which ids the code cites
-//! without knowing which ids exist, so a typo counted as coverage. This module makes the list of
-//! ids mechanical:
+//! an id such as `E01.FR.08`. With the list of ids extracted, `cargo xtask coverage` refuses a cited
+//! id that does not exist:
 //!
 //! ```text
 //! pdftotext -layout OCPP-2.0.1_edition4_part2_specification.pdf part2-2.0.1.txt
@@ -48,10 +47,10 @@ impl Edition {
     fn edition_note(self) -> &'static str {
         match self {
             Self::V2_0_1 => {
-                "OCPP 2.0.1 Edition 4 Part 2 - Specification (2025-12-03) and its errata 2026-09"
+                "OCPP 2.0.1 Edition 4 Part 2 - Specification (2025-12-03) and its errata 2026-11"
             }
             Self::V2_1 => {
-                "OCPP 2.1 Edition 2 Part 2 - Specification (2025-12-03) and its errata 2026-09"
+                "OCPP 2.1 Edition 2 Part 2 - Specification (2025-12-03) and its errata 2026-11"
             }
         }
     }
@@ -103,10 +102,10 @@ impl Edition {
                 match self {
                     Self::V2_0_1 => reference
                         .join("ocpp-2.0.1")
-                        .join("OCPP-2.0.1_edition4_errata_2026-09.txt"),
+                        .join("OCPP-2.0.1_edition4_errata_2026-11.txt"),
                     Self::V2_1 => reference
                         .join("ocpp-2.1")
-                        .join("OCPP-2.1_edition2_errata_2026-09.txt"),
+                        .join("OCPP-2.1_edition2_errata_2026-11.txt"),
                 }
             },
             PathBuf::from,

@@ -249,25 +249,25 @@ mod file {
     use alloc::format;
     use alloc::vec::Vec;
 
-    use std::fs::{File, OpenOptions};
-    use std::io::{BufRead, BufReader, Write};
     use std::path::{Path, PathBuf};
 
     use super::{JournalEntry, LedgerSnapshot, LedgerStore, StoreError};
+    use crate::journal::{Journal, io, replace_file};
 
     /// A [`LedgerStore`] in a directory: `snapshot.json` and an append-only `journal.jsonl`.
     ///
-    /// Every append is flushed with `sync_data` before it returns, and a checkpoint writes
-    /// the snapshot to a temporary file and renames it into place before truncating the
-    /// journal the same way — so a crash at any point leaves a state [`DurableLedger::open`]
-    /// rebuilds correctly. A partial final journal line (a crash mid-append) is discarded:
-    /// it was never reported as written. One process per directory.
+    /// An append is on the device before it returns, and one that fails leaves nothing behind.
+    /// A checkpoint replaces the snapshot atomically before it empties the journal, so a crash
+    /// at any point leaves a state [`DurableLedger::open`] rebuilds correctly. A partial final
+    /// journal line is discarded, since it was never reported as written; any other line that
+    /// cannot be read is an error. One process per directory: opening it again makes the
+    /// earlier opener's writes fail, or on Windows is refused.
     ///
     /// [`DurableLedger::open`]: super::DurableLedger::open
     #[derive(Debug)]
     pub struct FileLedgerStore {
-        dir: PathBuf,
-        journal: File,
+        snapshot: PathBuf,
+        journal: Journal,
     }
 
     impl FileLedgerStore {
@@ -277,115 +277,40 @@ mod file {
         ///
         /// The journal could not be opened.
         pub fn open(dir: impl AsRef<Path>) -> Result<Self, StoreError> {
-            let dir = dir.as_ref().to_path_buf();
-            let journal = Self::open_journal(&dir)?;
-            Ok(Self { dir, journal })
-        }
-
-        fn journal_path(dir: &Path) -> PathBuf {
-            dir.join("journal.jsonl")
-        }
-
-        fn snapshot_path(dir: &Path) -> PathBuf {
-            dir.join("snapshot.json")
-        }
-
-        fn open_journal(dir: &Path) -> Result<File, StoreError> {
-            let path = Self::journal_path(dir);
-            OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .map_err(|error| io(&path, &error))
-        }
-
-        /// Writes `bytes` to `path` through a temporary file and an atomic rename.
-        fn replace(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
-            let temporary = path.with_extension("tmp");
-            let mut file = File::create(&temporary).map_err(|error| io(&temporary, &error))?;
-            file.write_all(bytes)
-                .and_then(|()| file.sync_data())
-                .map_err(|error| io(&temporary, &error))?;
-            drop(file);
-            std::fs::rename(&temporary, path).map_err(|error| io(path, &error))
+            let dir = dir.as_ref();
+            Ok(Self {
+                snapshot: dir.join("snapshot.json"),
+                journal: Journal::open(dir.join("journal.jsonl"))?,
+            })
         }
     }
 
     impl LedgerStore for FileLedgerStore {
         fn load(&mut self) -> Result<(Option<LedgerSnapshot>, Vec<JournalEntry>), StoreError> {
-            let snapshot_path = Self::snapshot_path(&self.dir);
-            let snapshot = match std::fs::read(&snapshot_path) {
+            let snapshot = match std::fs::read(&self.snapshot) {
                 Ok(bytes) => Some(serde_json::from_slice(&bytes).map_err(|error| {
                     StoreError::new(format!(
                         "{}: not a ledger snapshot: {error}",
-                        snapshot_path.display()
+                        self.snapshot.display()
                     ))
                 })?),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(io(&snapshot_path, &error)),
+                Err(error) => return Err(io(&self.snapshot, &error)),
             };
-
-            let journal_path = Self::journal_path(&self.dir);
-            let mut entries = Vec::new();
-            let mut torn = false;
-            let file = File::open(&journal_path).map_err(|error| io(&journal_path, &error))?;
-            for line in BufReader::new(file).lines() {
-                let Ok(text) = line else {
-                    torn = true;
-                    break;
-                };
-                if text.trim().is_empty() {
-                    continue;
-                }
-                // Append-only: a line that does not parse can only be a crash mid-write, and
-                // nothing after it exists.
-                let Ok(entry) = serde_json::from_str::<JournalEntry>(&text) else {
-                    torn = true;
-                    break;
-                };
-                entries.push(entry);
-            }
-            if torn {
-                // Cut the torn tail off before anything is appended after it: the next entry
-                // would otherwise continue the half line, and the replay after the *next*
-                // restart would stop there and lose it.
-                let mut clean = Vec::new();
-                for entry in &entries {
-                    serde_json::to_writer(&mut clean, entry).map_err(|error| {
-                        StoreError::new(format!("unserializable entry: {error}"))
-                    })?;
-                    clean.push(b'\n');
-                }
-                Self::replace(&journal_path, &clean)?;
-                self.journal = Self::open_journal(&self.dir)?;
-            }
-            Ok((snapshot, entries))
+            Ok((snapshot, self.journal.records()?))
         }
 
         fn append(&mut self, entry: &JournalEntry) -> Result<(), StoreError> {
-            let path = Self::journal_path(&self.dir);
-            let mut line = serde_json::to_string(entry)
-                .map_err(|error| StoreError::new(format!("unserializable entry: {error}")))?;
-            line.push('\n');
-            self.journal
-                .write_all(line.as_bytes())
-                .and_then(|()| self.journal.sync_data())
-                .map_err(|error| io(&path, &error))
+            self.journal.append(entry)
         }
 
         fn checkpoint(&mut self, snapshot: &LedgerSnapshot) -> Result<(), StoreError> {
             let bytes = serde_json::to_vec(snapshot)
                 .map_err(|error| StoreError::new(format!("unserializable snapshot: {error}")))?;
-            Self::replace(&Self::snapshot_path(&self.dir), &bytes)?;
+            replace_file(&self.snapshot, &bytes)?;
             // Only now may the journal go: until the rename, it is what holds the state.
-            Self::replace(&Self::journal_path(&self.dir), b"")?;
-            self.journal = Self::open_journal(&self.dir)?;
-            Ok(())
+            self.journal.replace(core::iter::empty::<JournalEntry>())
         }
-    }
-
-    fn io(path: &Path, error: &std::io::Error) -> StoreError {
-        StoreError::new(format!("{}: {error}", path.display()))
     }
 }
 
@@ -547,6 +472,7 @@ mod tests {
         assert_eq!(ledger.ingest(&session()[2]).unwrap(), Ingested::Duplicate);
         let record = ledger.ledger().transaction(&station(), "tx-1").unwrap();
         assert!(!record.is_open());
+        drop(ledger);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

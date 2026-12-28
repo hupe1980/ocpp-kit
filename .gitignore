@@ -42,9 +42,6 @@ site/public/
 # tasks), `.specify/memory/constitution.md`, and the `/speckit-*` skills. Same
 # rule as `concepts/` — internal, and the published tree may not cite a path its
 # reader does not have; `scripts/concepts-check.sh` fails on one that does.
-#
-# Until 2026-11-07 `specs/` held the OCA corpus now under `concepts/reference/`;
-# a stale copy is ignored by the same line. Matches billing, sepa and agentplane.
 /specs/
 /.specify/
 /.claude/

@@ -149,11 +149,14 @@ impl<'a> Generator<'a> {
                     .and_then(Value::as_f64)
                     .unwrap_or(1000.0);
                 // Both integral and fractional values are generated: `Decimal` carries the
-                // number the schema instance wrote, so `5` comes back as `5` rather than as
-                // `5.0` and there is no longer a spelling the round trip cannot survive.
+                // number the schema instance wrote, so `5` comes back as `5`, not `5.0`.
                 let steps = self.rng.below(100) as f64 / 100.0;
                 let value = min + (max - min) * steps;
                 let rounded = (value * 100.0).round() / 100.0;
+                if let Some(step) = node.get("multipleOf").and_then(Value::as_f64) {
+                    // Divided, not multiplied: 163 / 10 is the double `16.3` is, 163 * 0.1 is not.
+                    return json!((rounded / step).round() / (1.0 / step));
+                }
                 if self.rng.chance(30) {
                     json!(rounded.trunc() as i64)
                 } else {
@@ -363,6 +366,12 @@ fn check_range(node: &Value, instance: &Value, path: &str, errors: &mut Vec<Stri
     if let Some(max) = node.get("maximum").and_then(Value::as_f64) {
         if value > max {
             errors.push(format!("{path}: maximum {max} violated ({value})"));
+        }
+    }
+    if let Some(step) = node.get("multipleOf").and_then(Value::as_f64) {
+        let steps = value / step;
+        if (steps - steps.round()).abs() > 1e-6 {
+            errors.push(format!("{path}: multipleOf {step} violated ({value})"));
         }
     }
 }

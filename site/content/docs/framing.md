@@ -91,8 +91,7 @@ assert_eq!(error.reply(Version::V2_1), FrameReply::CallResultError);
 assert_eq!(error.reply(Version::V2_0_1), FrameReply::Ignore);
 ```
 
-An unknown message *type* number is ignored on every version (2.0.1 errata 2026-02: Part 4
-§4.4 removed, `MessageTypeNotSupported` deprecated).
+An unknown message *type* number is ignored on every version.
 
 ```rust
 use ocpp_kit::Version;

@@ -281,6 +281,81 @@ impl TransactionIds for CounterTransactionIds {
     }
 }
 
+/// Why a transaction ends when no stop point went away, for [`TransactionMachine::stop`]. Each
+/// has the `triggerReason` and `stoppedReason` the specification pairs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum StopCause {
+    /// The driver presented the token again, or pressed a stop button that is not the emergency
+    /// stop (E07.FR.05).
+    Driver,
+    /// A token of the master pass group was presented (C16.FR.08).
+    MasterPass,
+    /// The CSMS sent a `RequestStopTransaction` (F03.FR.03).
+    Remote,
+    /// The CSMS did not accept the token after all (C15.FR.04).
+    Deauthorized,
+    /// The CSMS sent a `Reset` that does not wait (B12.FR.04).
+    ImmediateReset,
+    /// The cable was not plugged in within `EVConnectionTimeOut` (E03.FR.05).
+    ConnectionTimeout,
+    /// The emergency stop was pressed.
+    EmergencyStop,
+    /// The station lost power.
+    PowerLoss,
+    /// The station reset itself.
+    Reboot,
+    /// A ground fault circuit interrupter tripped.
+    GroundFault,
+    /// An overcurrent, or a short circuit.
+    OvercurrentFault,
+    /// The power quality is too poor to charge.
+    PowerQuality,
+    /// Any other fault (E06.FR.16).
+    OtherFault,
+}
+
+impl StopCause {
+    /// Its `triggerReason`.
+    #[must_use]
+    pub const fn trigger(self) -> &'static str {
+        match self {
+            Self::Driver | Self::MasterPass => "StopAuthorized",
+            Self::Remote => "RemoteStop",
+            Self::Deauthorized => "Deauthorized",
+            Self::ImmediateReset => "ResetCommand",
+            Self::ConnectionTimeout => "EVConnectTimeout",
+            Self::EmergencyStop
+            | Self::PowerLoss
+            | Self::Reboot
+            | Self::GroundFault
+            | Self::OvercurrentFault
+            | Self::PowerQuality
+            | Self::OtherFault => "AbnormalCondition",
+        }
+    }
+
+    /// Its `stoppedReason`.
+    #[must_use]
+    pub const fn stopped_reason(self) -> &'static str {
+        match self {
+            Self::Driver => "Local",
+            Self::MasterPass => "MasterPass",
+            Self::Remote => "Remote",
+            Self::Deauthorized => "DeAuthorized",
+            Self::ImmediateReset => "ImmediateReset",
+            Self::ConnectionTimeout => "Timeout",
+            Self::EmergencyStop => "EmergencyStop",
+            Self::PowerLoss => "PowerLoss",
+            Self::Reboot => "Reboot",
+            Self::GroundFault => "GroundFault",
+            Self::OvercurrentFault => "OvercurrentFault",
+            Self::PowerQuality => "PowerQuality",
+            Self::OtherFault => "Other",
+        }
+    }
+}
+
 /// Tracks one EVSE's transaction.
 pub struct TransactionMachine {
     start_points: BTreeSet<TxPoint>,
@@ -391,8 +466,8 @@ impl TransactionMachine {
                 }
             }
             Some(active) => {
-                // `DataSigned` is ignored as a stop point (the edition 2 stop requirement for it is gone): a meter that stops
-                // signing is not the end of a session.
+                // `DataSigned` is ignored as a stop point: a meter that stops signing is not the end of a
+                // session.
                 let stopped = self
                     .stop_points
                     .iter()
@@ -441,34 +516,16 @@ impl TransactionMachine {
         })
     }
 
-    /// Ends the transaction because the EV driver asked to at the station — presented the
-    /// token again, or pressed a stop button that is not the emergency stop.
+    /// Ends the transaction for a reason that is not one of the stop points going away.
     ///
-    /// E07.FR.05 (edition 4 wording): "the Charging Station SHOULD use a stoppedReason =
-    /// Local", with trigger `StopAuthorized`. `DeAuthorized` is for the CSMS revoking the
-    /// authorization (E07.FR.06), which is what a falling `authorized` condition reports.
-    pub fn stop_locally(&mut self, now: DateTime) -> Option<TxEvent> {
+    /// Returns `None` when no transaction is running.
+    pub fn stop(&mut self, cause: StopCause, now: DateTime) -> Option<TxEvent> {
         let active = self.active.take()?;
         Some(TxEvent::Ended {
             transaction_id: active.id,
             seq_no: active.next_seq,
-            trigger: "StopAuthorized",
-            stopped_reason: "Local",
-            timestamp: now,
-        })
-    }
-
-    /// Ends the transaction for a reason outside the stop points — `Remote`,
-    /// `DeAuthorized`, `EmergencyStop`, a reset.
-    pub fn abort(&mut self, stopped_reason: &'static str, now: DateTime) -> Option<TxEvent> {
-        let active = self.active.take()?;
-        Some(TxEvent::Ended {
-            transaction_id: active.id,
-            seq_no: active.next_seq,
-            // E06.FR.16 names this value exactly; "Abnormal" is not a TriggerReasonEnumType
-            // member and a conforming CSMS answers a PropertyConstraintViolation to it.
-            trigger: "AbnormalCondition",
-            stopped_reason,
+            trigger: cause.trigger(),
+            stopped_reason: cause.stopped_reason(),
             timestamp: now,
         })
     }
@@ -630,7 +687,7 @@ mod tests {
         };
         let _ = machine.observe(charging, now());
         assert!(matches!(
-            machine.stop_locally(now()),
+            machine.stop(StopCause::Driver, now()),
             Some(TxEvent::Ended {
                 trigger: "StopAuthorized",
                 stopped_reason: "Local",
@@ -638,7 +695,7 @@ mod tests {
             })
         ));
         assert!(
-            machine.stop_locally(now()).is_none(),
+            machine.stop(StopCause::Driver, now()).is_none(),
             "nothing left to stop"
         );
     }
@@ -869,30 +926,74 @@ mod tests {
         assert!(matches!(&events[0], TxEvent::Ended { .. }), "{events:?}");
     }
 
+    /// The trigger says who asked and the reason why; only a fault is an `AbnormalCondition`.
     #[test]
-    fn an_abort_ends_the_transaction_with_its_own_reason() {
-        let mut machine = machine();
-        machine.observe(
-            Conditions {
-                ev_connected: true,
-                authorized: true,
-                ..Conditions::default()
-            },
-            now(),
-        );
-        let event = machine.abort("Remote", now()).unwrap();
-        assert!(
-            matches!(
-                event,
-                TxEvent::Ended {
-                    stopped_reason: "Remote",
-                    trigger: "AbnormalCondition",
-                    ..
-                }
+    fn a_stop_carries_the_trigger_and_the_reason_of_its_cause() {
+        for (cause, trigger, stopped_reason) in [
+            (StopCause::Remote, "RemoteStop", "Remote"),
+            (StopCause::Deauthorized, "Deauthorized", "DeAuthorized"),
+            (StopCause::ImmediateReset, "ResetCommand", "ImmediateReset"),
+            (StopCause::ConnectionTimeout, "EVConnectTimeout", "Timeout"),
+            (StopCause::MasterPass, "StopAuthorized", "MasterPass"),
+            (
+                StopCause::EmergencyStop,
+                "AbnormalCondition",
+                "EmergencyStop",
             ),
-            "{event:?}"
-        );
-        assert!(machine.abort("Remote", now()).is_none());
+        ] {
+            let mut machine = machine();
+            machine.resume("tx-1", 4, Conditions::default());
+            assert_eq!(
+                machine.stop(cause, now()),
+                Some(TxEvent::Ended {
+                    transaction_id: "tx-1".into(),
+                    seq_no: 4,
+                    trigger,
+                    stopped_reason,
+                    timestamp: now(),
+                })
+            );
+            assert_eq!(machine.stop(cause, now()), None);
+        }
+    }
+
+    #[cfg(all(feature = "v2_0_1", feature = "v2_1"))]
+    #[test]
+    fn every_stop_cause_is_spelled_as_the_schemas_do() {
+        use crate::{v2_0_1, v2_1};
+        for cause in [
+            StopCause::Driver,
+            StopCause::MasterPass,
+            StopCause::Remote,
+            StopCause::Deauthorized,
+            StopCause::ImmediateReset,
+            StopCause::ConnectionTimeout,
+            StopCause::EmergencyStop,
+            StopCause::PowerLoss,
+            StopCause::Reboot,
+            StopCause::GroundFault,
+            StopCause::OvercurrentFault,
+            StopCause::PowerQuality,
+            StopCause::OtherFault,
+        ] {
+            let (trigger, reason) = (cause.trigger(), cause.stopped_reason());
+            assert!(!matches!(
+                v2_0_1::TriggerReason::from_wire(trigger),
+                v2_0_1::TriggerReason::UnknownValue(_)
+            ));
+            assert!(!matches!(
+                v2_1::TriggerReason::from_wire(trigger),
+                v2_1::TriggerReason::UnknownValue(_)
+            ));
+            assert!(!matches!(
+                v2_0_1::Reason::from_wire(reason),
+                v2_0_1::Reason::UnknownValue(_)
+            ));
+            assert!(!matches!(
+                v2_1::Reason::from_wire(reason),
+                v2_1::Reason::UnknownValue(_)
+            ));
+        }
     }
 
     #[test]

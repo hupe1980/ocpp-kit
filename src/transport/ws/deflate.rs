@@ -19,7 +19,7 @@ const TAIL: [u8; 4] = [0x00, 0x00, 0xFF, 0xFF];
 /// The widest LZ77 window, which is the only one this implementation compresses with.
 ///
 /// The pure-Rust DEFLATE backend does not expose the window size, so a *narrower* window
-/// cannot be produced. That is not a conformance problem: RFC 7692 §7.1.2.2 says a server
+/// cannot be produced. That is not a conformance problem: RFC 7692 §7.1.2.1 says a server
 /// declines an offer whose `server_max_window_bits` it cannot honour, which is exactly what
 /// [`accept_offer`] does — and a 15-bit *decompressor* reads a stream produced with any
 /// smaller window, so the receive path is unconstrained either way.
@@ -34,7 +34,7 @@ const MIN_WINDOW_BITS: u8 = 9;
 /// Only the two context-takeover parameters are negotiable here. The window size is not:
 /// the pure-Rust DEFLATE backend does not expose it, so an offer that would narrow this
 /// implementation's window is declined rather than accepted and violated — which is what
-/// RFC 7692 §7.1.2.2 prescribes.
+/// RFC 7692 §7.1.2.1 prescribes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DeflateParams {
     /// Whether the *server* resets its compressor after every message.
@@ -61,7 +61,7 @@ impl DeflateParams {
     ///
     /// Deliberately without `client_max_window_bits`: announcing it would entitle the server
     /// to answer with a value, and RFC 7692 then requires the client to honour it or fail the
-    /// connection. Not announcing it means the server *must not* send one (§7.1.2.1), so the
+    /// connection. Not announcing it means the server *must not* send one (§7.1.2.2), so the
     /// negotiation cannot land somewhere this implementation has to refuse.
     #[must_use]
     pub fn client_offer(self) -> String {
@@ -150,6 +150,10 @@ fn parse_offer(element: &str) -> Result<Option<Offer>, NegotiationError> {
             None => (part, None),
         };
         match name {
+            // §7.1.1: the two takeover parameters have no value.
+            "server_no_context_takeover" | "client_no_context_takeover" if value.is_some() => {
+                return Err(NegotiationError::Unknown(part.to_owned()));
+            }
             "server_no_context_takeover" => {
                 if offer.server_no_context_takeover {
                     return Err(NegotiationError::Duplicate(name.to_owned()));
@@ -207,7 +211,7 @@ pub fn accept_offer(header: Option<&str>) -> Option<(DeflateParams, String)> {
         let Ok(Some(offer)) = parse_offer(element) else {
             continue;
         };
-        // §7.1.2.2: a server that cannot use a narrower window declines the offer.
+        // §7.1.2.1: a server that cannot use a narrower window declines the offer.
         if offer
             .server_max_window_bits
             .is_some_and(|bits| bits < MAX_WINDOW_BITS)
@@ -218,10 +222,15 @@ pub fn accept_offer(header: Option<&str>) -> Option<(DeflateParams, String)> {
             server_no_context_takeover: offer.server_no_context_takeover,
             client_no_context_takeover: offer.client_no_context_takeover,
         };
-        // §7.1.2.1: `client_max_window_bits` must not appear in the response unless the
+        let mut response = params.to_header();
+        // §7.1.2.1: accepting an offer with this parameter means including it.
+        if offer.server_max_window_bits.is_some() {
+            response.push_str("; server_max_window_bits=15");
+        }
+        // §7.1.2.2: `client_max_window_bits` must not appear in the response unless the
         // client offered it — and there is nothing to gain by sending it when it did, since
         // a 15-bit decompressor reads any narrower stream.
-        return Some((params, params.to_header()));
+        return Some((params, response));
     }
     None
 }
@@ -251,9 +260,14 @@ pub fn accept_response(header: Option<&str>) -> Result<Option<DeflateParams>, Ne
 }
 
 /// Compresses outgoing messages and decompresses incoming ones.
+///
+/// Each direction's state is a few hundred kilobytes, so it is built for the first message that
+/// needs it and, without context takeover, dropped after every message.
 pub(crate) struct Deflate {
-    compress: Compress,
-    decompress: Decompress,
+    compress: Option<Compress>,
+    decompress: Option<Decompress>,
+    /// The peer ended its DEFLATE stream while the window was still in use.
+    window_lost: bool,
     reset_compressor: bool,
     reset_decompressor: bool,
     /// Messages below this many bytes are sent uncompressed: DEFLATE on a short payload costs
@@ -296,9 +310,9 @@ impl Deflate {
             ),
         };
         Self {
-            // Raw DEFLATE, no zlib header — RFC 7692 §7.2.1.
-            compress: Compress::new(Compression::default(), false),
-            decompress: Decompress::new(false),
+            compress: None,
+            decompress: None,
+            window_lost: false,
             reset_compressor: out_reset,
             reset_decompressor: in_reset,
             threshold,
@@ -312,22 +326,23 @@ impl Deflate {
 
     /// Compresses one message, returning the payload for a frame with `RSV1` set.
     pub(crate) fn compress(&mut self, payload: &[u8]) -> Result<Vec<u8>, DeflateError> {
-        if self.reset_compressor {
-            self.compress.reset();
-        }
+        // Raw DEFLATE, no zlib header — RFC 7692 §7.2.1.
+        let mut compress = self
+            .compress
+            .take()
+            .unwrap_or_else(|| Compress::new(Compression::default(), false));
         let mut out = Vec::with_capacity(payload.len() / 2 + 16);
         let mut input = payload;
         loop {
-            let before_in = self.compress.total_in();
-            let before_out = self.compress.total_out();
+            let before_in = compress.total_in();
+            let before_out = compress.total_out();
             out.reserve(256);
-            let status = self
-                .compress
+            let status = compress
                 .compress_vec(input, &mut out, FlushCompress::Sync)
                 .map_err(|_| DeflateError::Compress)?;
-            let consumed = usize::try_from(self.compress.total_in() - before_in).unwrap_or(0);
+            let consumed = usize::try_from(compress.total_in() - before_in).unwrap_or(0);
             input = &input[consumed..];
-            let produced = self.compress.total_out() - before_out;
+            let produced = compress.total_out() - before_out;
             if input.is_empty() && (produced == 0 || status == Status::StreamEnd) {
                 break;
             }
@@ -344,6 +359,9 @@ impl Deflate {
         } else if out.is_empty() {
             out.push(0x00);
         }
+        if !self.reset_compressor {
+            self.compress = Some(compress);
+        }
         Ok(out)
     }
 
@@ -353,9 +371,13 @@ impl Deflate {
         payload: &[u8],
         limit: usize,
     ) -> Result<Vec<u8>, DeflateError> {
-        if self.reset_decompressor {
-            self.decompress.reset(false);
+        if self.window_lost {
+            return Err(DeflateError::WindowLost);
         }
+        let mut decompress = self
+            .decompress
+            .take()
+            .unwrap_or_else(|| Decompress::new(false));
         // §7.2.2: the four bytes the sender removed are put back before inflating.
         let mut input = Vec::with_capacity(payload.len() + TAIL.len());
         input.extend_from_slice(payload);
@@ -364,8 +386,8 @@ impl Deflate {
         let mut out: Vec<u8> = Vec::with_capacity(payload.len() * 4);
         let mut cursor = &input[..];
         loop {
-            let before_in = self.decompress.total_in();
-            let before_out = self.decompress.total_out();
+            let before_in = decompress.total_in();
+            let before_out = decompress.total_out();
             // A compressed payload can expand enormously, so the limit is enforced as it
             // inflates rather than after: a zip bomb cannot allocate its way through, and
             // overshoot is bounded by one reservation. `>` rather than `>=`, to match what
@@ -378,15 +400,22 @@ impl Deflate {
                     .clamp(1, 64 * 1024)
                     .max(256),
             );
-            let status = self
-                .decompress
+            let status = decompress
                 .decompress_vec(cursor, &mut out, FlushDecompress::Sync)
                 .map_err(|_| DeflateError::Decompress)?;
-            let consumed = usize::try_from(self.decompress.total_in() - before_in).unwrap_or(0);
+            let consumed = usize::try_from(decompress.total_in() - before_in).unwrap_or(0);
             cursor = &cursor[consumed..];
-            let produced = self.decompress.total_out() - before_out;
+            let produced = decompress.total_out() - before_out;
             if status == Status::StreamEnd {
-                break;
+                // §7.2.3.4 allows a final block; what follows it is a new stream. The backend
+                // cannot hand the window over to that one, so with context takeover the next
+                // message could refer to data that is gone, and is refused instead of misread.
+                self.window_lost = !self.reset_decompressor;
+                decompress = Decompress::new(false);
+                if cursor.is_empty() {
+                    break;
+                }
+                continue;
             }
             if cursor.is_empty() && produced == 0 {
                 break;
@@ -397,6 +426,9 @@ impl Deflate {
         }
         if out.len() > limit {
             return Err(DeflateError::TooLarge);
+        }
+        if !self.reset_decompressor {
+            self.decompress = Some(decompress);
         }
         Ok(out)
     }
@@ -411,6 +443,9 @@ pub enum DeflateError {
     Decompress,
     /// The message inflated past the configured limit.
     TooLarge,
+    /// The peer ended its DEFLATE stream in an earlier message although it had negotiated to
+    /// keep the window.
+    WindowLost,
 }
 
 impl fmt::Display for DeflateError {
@@ -418,6 +453,7 @@ impl fmt::Display for DeflateError {
         f.write_str(match self {
             DeflateError::Compress => "could not compress the message",
             DeflateError::Decompress => "the compressed message is corrupt",
+            DeflateError::WindowLost => "the peer ended the shared compression window",
             DeflateError::TooLarge => "the compressed message inflates past the size limit",
         })
     }
@@ -477,6 +513,34 @@ mod tests {
         // …and in the other direction.
         let compressed = server.compress(payload).unwrap();
         assert_eq!(client.decompress(&compressed, 1 << 20).unwrap(), payload);
+    }
+
+    /// §7.2.3.4: a message may end its DEFLATE stream. Without context takeover that costs
+    /// nothing; with it, the next message may refer to a window that is gone, so it is refused
+    /// rather than misread.
+    #[test]
+    fn a_final_block_ends_the_stream_and_not_silently_the_connection() {
+        let payload = br#"[2,"1","Heartbeat",{}]"#;
+        let mut wire = Vec::with_capacity(256);
+        Compress::new(Compression::default(), false)
+            .compress_vec(payload, &mut wire, FlushCompress::Finish)
+            .unwrap();
+        wire.push(0);
+
+        let (_, mut kept) = pair(DeflateParams::default());
+        assert_eq!(kept.decompress(&wire, 1 << 20).unwrap(), payload);
+        assert_eq!(
+            kept.decompress(&wire, 1 << 20),
+            Err(DeflateError::WindowLost)
+        );
+
+        let (_, mut reset) = pair(DeflateParams {
+            client_no_context_takeover: true,
+            ..DeflateParams::default()
+        });
+        for _ in 0..3 {
+            assert_eq!(reset.decompress(&wire, 1 << 20).unwrap(), payload);
+        }
     }
 
     #[test]

@@ -4,8 +4,7 @@ description = "Why ocpp-kit ships its own RFC 6455 implementation: OCPP 2.1 requ
 weight = 60
 +++
 
-Most crates that speak a protocol over WebSocket hand the WebSocket part to a library. This one
-does not, and the reason is a single line of OCPP 2.1:
+ocpp-kit has its own WebSocket implementation because of one table in OCPP 2.1:
 
 > **Table 2. WebSocket compression support requirement for devices**
 > Charging Station: Optional · **CSMS: Required** · **Local Controller: Required**
@@ -39,18 +38,14 @@ widened where the specification demands it.
   "compressed", and only where §6 puts it: on the first frame of a data message. On a
   continuation or a control frame it is a reserved bit with no meaning, and is refused.
 * **Liveness.** A ping that goes unanswered for the configured timeout ends the session, which
-  is the only way Part 4 §5.3's end-to-end check actually checks anything: a connection a
-  mobile network has dropped stays writable until the operating system's TCP timeout expires,
-  and that can be minutes.
+  is Part 4 §5.3's end-to-end check: a connection a mobile network has dropped can stay writable
+  for minutes.
 
 ## How it is checked
 
-Writing a WebSocket implementation is not a thing to do casually; the protocol has a long
-history of framing bugs, and several of them are security bugs.
-
 | | |
 |---|---|
-| **Unit tests** | 48, one per rule: masking at every alignment, each length form, fragmentation, interleaved control frames, close-code validation, size limits, UTF-8, RSV bits |
+| **Unit tests** | One per rule: masking at every alignment, each length form, fragmentation, interleaved control frames, close-code validation, size limits, UTF-8, RSV bits |
 | **Interop** | Every frame is put past `tokio-tungstenite` — an independent, widely used implementation — in both directions. Our server serves its client; our client talks to its server; a message it fragments, we reassemble. It is a **dev-dependency**: the reference, never the runtime. |
 | **Fuzzing** | `cargo fuzz run websocket` drives the codec with arbitrary bytes, asserting that decoding always terminates, never panics, and that anything decoded survives a re-encode |
 | **On the wire** | A test drives a raw socket, checks the CSMS answers `Sec-WebSocket-Extensions: permessage-deflate`, sends a compressed frame with `RSV1` set, and checks the answer comes back compressed too |
@@ -80,7 +75,7 @@ let station = Station::builder()
 # Ok(()) }
 ```
 
-Two details that matter:
+Three details that matter:
 
 * **A short message is not compressed.** DEFLATE on a 40-byte `CALLRESULT` costs more bytes
   than it saves, so messages below a threshold go out with `RSV1` clear. A connection that has
@@ -91,10 +86,8 @@ Two details that matter:
 * **An extension the station did not offer fails the handshake.** RFC 6455 §4.1 requires it,
   whether or not the station offered compression.
 
-Context takeover is where the ratio comes from. OCPP traffic is extremely repetitive: the same
-action names, the same JSON keys, the same station identity, message after message. Carrying
-the compressor's window between messages makes the second copy of a `TransactionEvent` compress
-several times better than the first. `cargo bench` reports:
+Context takeover is where the ratio comes from: OCPP repeats the same action names and JSON keys
+in every message, and the compressor's window carries over between them. `cargo bench` reports:
 
 ```text
 ws/encode (masked)                time: [109.90 ns 110.34 ns 110.78 ns]
@@ -103,9 +96,7 @@ ws/encode (permessage-deflate)    time: [1.6525 µs 1.6568 µs 1.6613 µs]
 permessage-deflate: 538 bytes -> 26 bytes (5% of the original)
 ```
 
-A repeated `TransactionEvent` frame goes out at **5 % of its size** once the window has warmed
-up. On a metered mobile connection carrying a meter value every 60 seconds, that is the
-difference the specification is pointing at.
+A repeated `TransactionEvent` frame goes out at **5 % of its size** once the window has warmed up.
 
 ## What it deliberately does not do
 

@@ -64,7 +64,7 @@ mod store_file;
 mod time;
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -75,8 +75,11 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use crate::actions;
+use crate::decimal::Decimal;
 use crate::message::{MessageKind, Origin};
-use crate::rpc::{CallError, CallErrorRef, ErrorCode, Frame, FrameError, FrameReply};
+use crate::rpc::{
+    CallError, CallErrorRef, ErrorCode, Frame, FrameError, FrameReply, MessageTypeId,
+};
 use crate::types::{DateTime, IdGenerator, MessageId};
 use crate::version::Version;
 
@@ -428,6 +431,30 @@ pub enum ProtocolViolation {
         /// The store's complaint.
         error: StoreError,
     },
+    /// The peer sent a request to a station it has `Rejected` and that is still waiting out
+    /// the retry interval (B03.FR.03, 1.6 §4.2).
+    ///
+    /// 2.x answers `SecurityError` (B03.FR.08); a 1.6 station "SHALL NOT respond".
+    RequestWhileRejected {
+        /// The action name.
+        action: String,
+    },
+    /// Queued transaction messages were built for another OCPP version than the one this
+    /// connection speaks.
+    ///
+    /// Their payloads do not exist in the negotiated version, so they stay queued — and
+    /// stored — until a connection speaks theirs again.
+    HeldForOtherVersion {
+        /// How many messages are held back.
+        count: usize,
+    },
+    /// The peer sent more `SEND`s than are being handled; this one was dropped.
+    ///
+    /// A `SEND` is never answered, so nothing else paces the peer.
+    TooManySends {
+        /// The action name.
+        action: String,
+    },
     /// A frame this peer wanted to send could not be serialized.
     ///
     /// Only reachable from a payload the application supplied, since everything else the
@@ -473,8 +500,16 @@ pub enum CallFailure {
     Timeout,
     /// The connection went away and the message was not queued.
     Disconnected,
-    /// A transaction message used up its attempts and was skipped (1.6 §3.7.1).
+    /// The peer's answer arrived but could not be read.
+    UnreadableAnswer,
+    /// A transaction message used up its attempts without an answer and was skipped
+    /// (E13.FR.04, 1.6 §3.7.1).
+    ///
+    /// When the last attempt was answered with a `CALLERROR` the failure is
+    /// [`Rejected`](Self::Rejected), which says why.
     RetriesExhausted,
+    /// The connection came up on another OCPP version than the message was built for.
+    VersionChanged,
     /// The offline queue is full.
     QueueFull,
     /// The application withdrew the call before it was transmitted.
@@ -489,6 +524,10 @@ impl fmt::Display for CallFailure {
             CallFailure::Rejected(error) => write!(f, "peer answered {error}"),
             CallFailure::Timeout => f.write_str("no answer before the message timeout"),
             CallFailure::Disconnected => f.write_str("connection lost"),
+            CallFailure::UnreadableAnswer => f.write_str("the answer could not be read"),
+            CallFailure::VersionChanged => {
+                f.write_str("the connection speaks another OCPP version than the message")
+            }
             CallFailure::RetriesExhausted => f.write_str("transaction message attempts exhausted"),
             CallFailure::QueueFull => f.write_str("offline queue is full"),
             CallFailure::Cancelled => f.write_str("cancelled before transmission"),
@@ -670,6 +709,8 @@ impl std::error::Error for EngineError {}
 #[derive(Debug)]
 struct Pending {
     token: CallToken,
+    /// The version the payload was built for.
+    version: Version,
     action: String,
     payload: Box<RawValue>,
     kind: MessageKind,
@@ -700,16 +741,44 @@ struct InFlight {
 /// Minimal view of a `BootNotificationResponse`, the one payload the engine looks inside.
 ///
 /// The three members it needs have the same names and meanings in 1.6 and 2.x, so one shape
-/// covers every version. Nothing else is parsed, and a payload that does not match is
-/// ignored rather than treated as an error — the application still sees it in full.
+/// covers every version. Each is read on its own: a CSMS that writes `"interval": 300.0` or
+/// a malformed `currentTime` has still accepted the station.
 #[derive(Deserialize)]
 struct BootAnswer<'a> {
-    status: &'a str,
-    #[serde(default)]
-    interval: Option<u64>,
-    #[serde(default)]
-    #[serde(rename = "currentTime")]
-    current_time: Option<DateTime>,
+    #[serde(borrow)]
+    status: &'a RawValue,
+    #[serde(borrow, default)]
+    interval: Option<&'a RawValue>,
+    #[serde(borrow, default, rename = "currentTime")]
+    current_time: Option<&'a RawValue>,
+}
+
+impl BootAnswer<'_> {
+    fn state(&self) -> Option<BootState> {
+        match serde_json::from_str::<String>(self.status.get())
+            .ok()?
+            .as_str()
+        {
+            "Accepted" => Some(BootState::Accepted),
+            "Pending" => Some(BootState::Pending),
+            "Rejected" => Some(BootState::Rejected),
+            _ => None,
+        }
+    }
+
+    /// The interval, unless it is absent, zero or unusable.
+    fn interval(&self) -> Option<Duration> {
+        let seconds = serde_json::from_str::<Decimal>(self.interval?.get()).ok()?;
+        let seconds = i64::try_from(seconds.trunc_to(0)?).ok()?;
+        u64::try_from(seconds)
+            .ok()
+            .filter(|seconds| *seconds > 0)
+            .map(Duration::from_secs)
+    }
+
+    fn current_time(&self) -> Option<DateTime> {
+        serde_json::from_str(self.current_time?.get()).ok()
+    }
 }
 
 #[derive(Deserialize)]
@@ -735,12 +804,13 @@ pub struct Engine<S: MessageStore = MemStore> {
     outputs: VecDeque<Output>,
     queue: VecDeque<Pending>,
     inflight: Option<InFlight>,
-    /// The ids of the `CALL`s the peer is waiting on.
+    /// The ids of the `CALL`s the peer is waiting on, and whether each is a
+    /// `BootNotification`, whose answer decides the station's boot state.
     ///
     /// Normally at most one — that is the rule — but [`InboundConcurrency::Serve`] means a
     /// peer that breaks it is answered anyway, and every one of its calls still has to be
     /// matched to its answer.
-    peer_inflight: BTreeSet<MessageId>,
+    peer_inflight: BTreeMap<MessageId, bool>,
     connected: bool,
     version: Version,
     now: Instant,
@@ -781,7 +851,7 @@ impl<S: MessageStore> Engine<S> {
             outputs: VecDeque::new(),
             queue: VecDeque::new(),
             inflight: None,
-            peer_inflight: BTreeSet::new(),
+            peer_inflight: BTreeMap::new(),
             connected: false,
             version,
             now: Instant::ZERO,
@@ -816,7 +886,7 @@ impl<S: MessageStore> Engine<S> {
             return;
         }
         self.boot = BootState::Idle;
-        self.boot_retry_at = None;
+        self.clear_boot_retry();
         self.outputs.push_back(Output::BootState(BootState::Idle));
     }
 
@@ -857,17 +927,12 @@ impl<S: MessageStore> Engine<S> {
             .filter_map(|entry| entry.seq)
             .chain(self.inflight.as_ref().and_then(|inflight| inflight.seq))
             .collect();
-        let mut room = self
-            .config
-            .offline
-            .max_queued
-            .saturating_sub(self.queue.len());
         let mut adopted = 0;
         for (seq, entry) in self.store.pending()? {
             if held.contains(&seq) {
                 continue;
             }
-            if room == 0 {
+            if !self.has_room(entry.transactional) {
                 break;
             }
             let pending = self.stored(seq, entry);
@@ -877,7 +942,6 @@ impl<S: MessageStore> Engine<S> {
                 .position(|queued| queued.seq.is_some_and(|queued| queued > seq))
                 .unwrap_or(self.queue.len());
             self.queue.insert(at, pending);
-            room -= 1;
             adopted += 1;
         }
         if adopted > 0 {
@@ -890,6 +954,7 @@ impl<S: MessageStore> Engine<S> {
     fn stored(&mut self, seq: Seq, entry: QueuedCall) -> Pending {
         Pending {
             token: self.mint_token(),
+            version: entry.version,
             action: entry.action,
             payload: entry.payload,
             kind: entry.kind,
@@ -936,6 +1001,23 @@ impl<S: MessageStore> Engine<S> {
     #[must_use]
     pub fn is_connected(&self) -> bool {
         self.connected
+    }
+
+    /// Changes the heartbeat interval; `None` or zero stops the heartbeats.
+    ///
+    /// The CSMS sets the first one in its `BootNotificationResponse` and may change it later
+    /// through `HeartbeatInterval` / `OCPPCommCtrlr.HeartbeatInterval` (B01.FR.06, G02), a
+    /// setting the application receives and passes on here.
+    pub fn set_heartbeat_interval(&mut self, now: Instant, interval: Option<Duration>) {
+        self.advance(now);
+        self.heartbeat_interval = interval.filter(|interval| !interval.is_zero());
+        if self.heartbeat_interval.is_some() {
+            if self.connected {
+                self.arm_heartbeat();
+            }
+        } else if self.heartbeat_at.take().is_some() {
+            self.outputs.push_back(Output::ClearTimer(Timer::Heartbeat));
+        }
     }
 
     /// The boot state machine's current state.
@@ -1062,7 +1144,13 @@ impl<S: MessageStore> Engine<S> {
         let persist = options.persist.unwrap_or(transactional);
         let queue_when_offline = options
             .queue_when_offline
-            .unwrap_or(transactional || self.config.offline.queue_all_messages);
+            // Registering is the first thing to do on a connection, so it may be asked for
+            // before there is one.
+            .unwrap_or(
+                transactional
+                    || action == "BootNotification"
+                    || self.config.offline.queue_all_messages,
+            );
 
         let token = self.mint_token();
         if !self.connected && !queue_when_offline {
@@ -1072,7 +1160,8 @@ impl<S: MessageStore> Engine<S> {
             self.fail(token, None, action, CallFailure::Disconnected);
             return Ok(token);
         }
-        if self.queue.len() >= self.config.offline.max_queued {
+        // Registering is what lets the queue drain, so a full queue never holds it back.
+        if action != "BootNotification" && !self.has_room(transactional) {
             self.fail(token, None, action, CallFailure::QueueFull);
             return Ok(token);
         }
@@ -1080,6 +1169,7 @@ impl<S: MessageStore> Engine<S> {
         let mut seq = None;
         if persist {
             let entry = QueuedCall {
+                version: self.version,
                 action: action.to_string(),
                 payload: payload.clone(),
                 kind,
@@ -1105,6 +1195,7 @@ impl<S: MessageStore> Engine<S> {
 
         self.queue.push_back(Pending {
             token,
+            version: self.version,
             action: action.to_string(),
             payload,
             kind,
@@ -1127,9 +1218,9 @@ impl<S: MessageStore> Engine<S> {
         payload: &RawValue,
     ) -> Result<(), EngineError> {
         self.advance(now);
-        self.take_peer_request(id)?;
+        let boot = self.take_peer_request(id)?;
         // The CSMS side learns the boot verdict from the answer it is sending.
-        if self.config.role == Role::Csms {
+        if boot && self.config.role == Role::Csms {
             self.observe_boot_answer(payload, /* outgoing */ true);
         }
         let frame = Frame::CallResult {
@@ -1137,6 +1228,7 @@ impl<S: MessageStore> Engine<S> {
             payload: alloc::borrow::Cow::Borrowed(payload),
         };
         self.transmit(&frame);
+        self.check_drain();
         Ok(())
     }
 
@@ -1154,6 +1246,7 @@ impl<S: MessageStore> Engine<S> {
             error: error.into(),
         };
         self.transmit(&frame);
+        self.check_drain();
         Ok(())
     }
 
@@ -1183,7 +1276,8 @@ impl<S: MessageStore> Engine<S> {
     ///
     /// Returns `true` if it was still in the queue. A call that is already outstanding
     /// cannot be withdrawn — the peer will answer it.
-    pub fn cancel(&mut self, token: CallToken) -> bool {
+    pub fn cancel(&mut self, now: Instant, token: CallToken) -> bool {
+        self.advance(now);
         let Some(index) = self.queue.iter().position(|entry| entry.token == token) else {
             return false;
         };
@@ -1195,11 +1289,15 @@ impl<S: MessageStore> Engine<S> {
             action: entry.action,
             result: Err(CallFailure::Cancelled),
         }));
+        // It may have been what the messages behind it, or the drain, were waiting for.
+        self.pump();
+        self.check_drain();
         true
     }
 
     /// Starts a graceful drain: no new calls are accepted, the outstanding call is allowed
-    /// to finish and the queue is flushed, then [`Output::Close`] is emitted.
+    /// to finish, the queue is flushed and the peer's requests are answered, then
+    /// [`Output::Close`] is emitted.
     ///
     /// If `deadline` passes first, the connection is closed with
     /// [`CloseReason::DrainTimedOut`] and the queue is left in the durable store.
@@ -1226,7 +1324,35 @@ impl<S: MessageStore> Engine<S> {
         // already-accepted station has to pick its heartbeat back up here — nothing else
         // will re-arm it.
         self.arm_heartbeat();
+        self.fail_other_versions();
         self.pump();
+    }
+
+    /// Settles what was queued for another version than the one just negotiated: transaction
+    /// messages are held (they are billing data, and [`eligible`](Self::eligible) keeps them
+    /// back), everything else fails now.
+    fn fail_other_versions(&mut self) {
+        let mut held = 0;
+        for entry in core::mem::take(&mut self.queue) {
+            if entry.version != self.version && !entry.transactional {
+                self.ack_store(entry.seq);
+                self.fail(
+                    entry.token,
+                    None,
+                    &entry.action,
+                    CallFailure::VersionChanged,
+                );
+                continue;
+            }
+            held += usize::from(entry.version != self.version);
+            self.queue.push_back(entry);
+        }
+        if held > 0 {
+            self.outputs
+                .push_back(Output::Violation(ProtocolViolation::HeldForOtherVersion {
+                    count: held,
+                }));
+        }
     }
 
     fn on_disconnected(&mut self) {
@@ -1238,7 +1364,14 @@ impl<S: MessageStore> Engine<S> {
         self.heartbeat_at = None;
 
         if let Some(inflight) = self.inflight.take() {
-            self.requeue_or_fail(inflight, CallFailure::Disconnected);
+            if inflight.transactional {
+                // Losing the connection is not the CSMS failing to process the message
+                // (E13), so it costs no attempt: it goes out first after the reconnect.
+                let attempts = inflight.attempts - 1;
+                self.requeue(inflight, attempts, None);
+            } else {
+                self.requeue_or_fail(inflight, CallFailure::Disconnected);
+            }
         }
         // Messages that must not survive the outage are failed now, in order.
         let mut kept = VecDeque::with_capacity(self.queue.len());
@@ -1313,48 +1446,13 @@ impl<S: MessageStore> Engine<S> {
         self.arm_heartbeat();
         let frame = match Frame::parse(text, self.version) {
             Ok(frame) => frame,
-            Err(error) => {
-                if self.over_rate() {
-                    return;
-                }
-                let reply = error.reply(self.version);
-                let reply_id = error.reply_id();
-                let code = error.error_code();
-                // One violation per frame: the specific one when the frame got far enough to
-                // name what was wrong with it, the general one otherwise.
-                self.outputs.push_back(Output::Violation(match &error {
-                    FrameError::UnknownMessageType { number } => {
-                        ProtocolViolation::UnknownMessageType {
-                            number: number.clone(),
-                        }
-                    }
-                    _ => ProtocolViolation::MalformedFrame { error },
-                }));
-                // §4.2.3 — a CALL gets a CALLERROR, a CALLRESULT gets a CALLRESULTERROR, and
-                // a SEND or a broken error frame gets nothing at all.
-                let answer = match reply {
-                    FrameReply::Ignore => return,
-                    FrameReply::CallError => Frame::CallError {
-                        id: reply_id,
-                        error: CallError::new(code, "frame could not be processed").into(),
-                    },
-                    FrameReply::CallResultError => Frame::CallResultError {
-                        id: reply_id,
-                        error: CallError::new(code, "result could not be processed").into(),
-                    },
-                };
-                self.transmit(&answer);
-                return;
-            }
+            Err(error) => return self.on_unreadable(error),
         };
 
         // The answer to our own outstanding call is paced by us, so it is never counted.
         // Everything else the peer sends is.
         let expected = matches!(frame, Frame::CallResult { .. } | Frame::CallError { .. })
-            && self
-                .inflight
-                .as_ref()
-                .is_some_and(|inflight| &inflight.id == frame.id());
+            && self.awaits(frame.id());
         if !expected && self.over_rate() {
             // Before every other inbound check: a refused call must cost nothing but this
             // answer, and must not occupy an in-flight slot. A SEND is never answered (FR.07);
@@ -1409,6 +1507,113 @@ impl<S: MessageStore> Engine<S> {
         }
     }
 
+    /// Whether `id` is our outstanding call.
+    fn awaits(&self, id: &MessageId) -> bool {
+        self.inflight
+            .as_ref()
+            .is_some_and(|inflight| &inflight.id == id)
+    }
+
+    /// A frame that did not parse: reported, answered as §4.2.3 says, and — when it was meant
+    /// to answer our call — the end of that call.
+    fn on_unreadable(&mut self, error: FrameError) {
+        let answers_ours = matches!(
+            error.message_type(),
+            Some(MessageTypeId::CallResult | MessageTypeId::CallError)
+        ) && error.id().is_some_and(|id| self.awaits(id));
+        if !answers_ours && self.over_rate() {
+            return;
+        }
+        let reply = error.reply(self.version);
+        let reply_id = error.reply_id();
+        let code = error.error_code();
+        // One violation per frame: the specific one when the frame got far enough to
+        // name what was wrong with it, the general one otherwise.
+        self.outputs.push_back(Output::Violation(match &error {
+            FrameError::UnknownMessageType { number } => ProtocolViolation::UnknownMessageType {
+                number: number.clone(),
+            },
+            _ => ProtocolViolation::MalformedFrame { error },
+        }));
+        // §4.2.3 — a CALL gets a CALLERROR, a CALLRESULT gets a CALLRESULTERROR, and
+        // a SEND or a broken error frame gets nothing at all.
+        let answer = match reply {
+            FrameReply::Ignore => None,
+            FrameReply::CallError => Some(Frame::CallError {
+                id: reply_id,
+                error: CallError::new(code, "frame could not be processed").into(),
+            }),
+            FrameReply::CallResultError => Some(Frame::CallResultError {
+                id: reply_id,
+                error: CallError::new(code, "result could not be processed").into(),
+            }),
+        };
+        if let Some(answer) = answer {
+            self.transmit(&answer);
+        }
+        // The answer to our call is as good as it will get: waiting for the timeout
+        // would only hold up the queue.
+        if answers_ours {
+            if let Some(inflight) = self.inflight.take() {
+                self.outputs
+                    .push_back(Output::ClearTimer(Timer::CallTimeout));
+                self.requeue_or_fail(inflight, CallFailure::UnreadableAnswer);
+                self.pump();
+                self.check_drain();
+            }
+        }
+    }
+
+    /// Whether a further `CALL` from the peer may be served beside those already running. One
+    /// that may not has been answered.
+    fn has_slot_for(&mut self, id: &MessageId) -> bool {
+        // §4.2.3 lists "an existing message with the same unique identifier is being
+        // handled already" as a CALLERROR condition — and answering it as an ordinary
+        // request would make the two answers indistinguishable to the peer.
+        if self.peer_inflight.contains_key(id) {
+            self.outputs
+                .push_back(Output::Violation(ProtocolViolation::DuplicateMessageId {
+                    id: id.clone(),
+                }));
+            self.reject(
+                id,
+                MessageKind::Call,
+                CallError::new(
+                    ErrorCode::RpcFrameworkError,
+                    "a CALL with this MessageId is already being handled (Part 4 §4.2.3)",
+                ),
+            );
+            return false;
+        }
+        if !self.peer_inflight.is_empty() {
+            self.outputs
+                .push_back(Output::Violation(ProtocolViolation::ConcurrentCall {
+                    id: id.clone(),
+                }));
+            // Serving extra calls is a kindness to non-conforming peers, not an
+            // invitation to hold unbounded state on their behalf.
+            let over_limit = self.peer_inflight.len() >= self.config.max_peer_requests;
+            if over_limit {
+                self.outputs
+                    .push_back(Output::Violation(ProtocolViolation::TooManyPeerRequests {
+                        id: id.clone(),
+                    }));
+            }
+            if over_limit || self.config.inbound_concurrency == InboundConcurrency::Reject {
+                self.reject(
+                    id,
+                    MessageKind::Call,
+                    CallError::new(
+                        ErrorCode::ProtocolError,
+                        "a CALL is already outstanding in this direction (Part 4 §4.1.1)",
+                    ),
+                );
+                return false;
+            }
+        }
+        true
+    }
+
     fn on_call(
         &mut self,
         id: MessageId,
@@ -1449,50 +1654,29 @@ impl<S: MessageStore> Engine<S> {
             return;
         }
 
-        if received == MessageKind::Call {
-            // §4.2.3 lists "an existing message with the same unique identifier is being
-            // handled already" as a CALLERROR condition — and answering it as an ordinary
-            // request would make the two answers indistinguishable to the peer.
-            if self.peer_inflight.contains(&id) {
-                self.outputs
-                    .push_back(Output::Violation(ProtocolViolation::DuplicateMessageId {
-                        id: id.clone(),
-                    }));
+        // B03.FR.08 — while Rejected, a 2.x station answers anything the CSMS starts with
+        // SecurityError. 1.6 §4.2: it "SHALL NOT respond to any Central System initiated
+        // message".
+        if self.config.role == Role::ChargingStation
+            && self.config.enforce_boot_gate
+            && self.boot == BootState::Rejected
+        {
+            self.outputs
+                .push_back(Output::Violation(ProtocolViolation::RequestWhileRejected {
+                    action: action.to_string(),
+                }));
+            if self.version != Version::V1_6 {
                 self.reject(
                     &id,
                     received,
-                    CallError::new(
-                        ErrorCode::RpcFrameworkError,
-                        "a CALL with this MessageId is already being handled (Part 4 §4.2.3)",
-                    ),
+                    CallError::security("this charging station is rejected (B03.FR.08)"),
                 );
-                return;
             }
-            if !self.peer_inflight.is_empty() {
-                self.outputs
-                    .push_back(Output::Violation(ProtocolViolation::ConcurrentCall {
-                        id: id.clone(),
-                    }));
-                // Serving extra calls is a kindness to non-conforming peers, not an
-                // invitation to hold unbounded state on their behalf.
-                let over_limit = self.peer_inflight.len() >= self.config.max_peer_requests;
-                if over_limit {
-                    self.outputs.push_back(Output::Violation(
-                        ProtocolViolation::TooManyPeerRequests { id: id.clone() },
-                    ));
-                }
-                if over_limit || self.config.inbound_concurrency == InboundConcurrency::Reject {
-                    self.reject(
-                        &id,
-                        received,
-                        CallError::new(
-                            ErrorCode::ProtocolError,
-                            "a CALL is already outstanding in this direction (Part 4 §4.1.1)",
-                        ),
-                    );
-                    return;
-                }
-            }
+            return;
+        }
+
+        if received == MessageKind::Call && !self.has_slot_for(&id) {
+            return;
         }
 
         // B01.FR.10 / B02.FR.09 — a CSMS answers an unsolicited call with SecurityError once
@@ -1500,12 +1684,13 @@ impl<S: MessageStore> Engine<S> {
         // Station has received a BootNotificationResponse with a status other than
         // Accepted", so it does **not** apply before any BootNotification has been answered:
         // Part 4 §5.4 explicitly lets a station reconnect without repeating one.
-        // BootNotification itself is always allowed, and so is anything the CSMS asked for.
+        // BootNotification itself is always allowed, and so is anything the CSMS asked for —
+        // unless it rejected the station, which leaves only BootNotification (B03.FR.07).
         if self.config.role == Role::Csms
             && self.config.enforce_boot_gate
             && self.boot.blocks_unsolicited_traffic()
             && action != "BootNotification"
-            && !self.solicited.contains(action)
+            && (self.boot == BootState::Rejected || !self.solicited.contains(action))
         {
             self.reject(
                 &id,
@@ -1518,12 +1703,9 @@ impl<S: MessageStore> Engine<S> {
             return;
         }
 
-        if self.config.role == Role::Csms && action == "BootNotification" {
-            self.boot = BootState::Idle;
-        }
-
         if received == MessageKind::Call {
-            self.peer_inflight.insert(id.clone());
+            self.peer_inflight
+                .insert(id.clone(), action == "BootNotification");
         }
         self.outputs.push_back(Output::Request(IncomingRequest {
             id,
@@ -1578,17 +1760,11 @@ impl<S: MessageStore> Engine<S> {
                 }));
             return;
         };
-        // A CALLERROR is a definitive answer, so it is not retried — unlike a timeout or a
-        // dropped connection, retrying it would just produce the same error.
-        self.ack_store(inflight.seq);
+        // For a transaction message a CALLERROR is one more failure to process it, retried
+        // until the attempts run out (E13.FR.02); for anything else it is the final answer.
         self.outputs
             .push_back(Output::ClearTimer(Timer::CallTimeout));
-        self.outputs.push_back(Output::Outcome(CallOutcome {
-            token: inflight.token,
-            id: Some(inflight.id),
-            action: inflight.action,
-            result: Err(CallFailure::Rejected(error.to_call_error())),
-        }));
+        self.requeue_or_fail(inflight, CallFailure::Rejected(error.to_call_error()));
         self.pump();
         self.check_drain();
     }
@@ -1608,11 +1784,30 @@ impl<S: MessageStore> Engine<S> {
         }
     }
 
-    fn take_peer_request(&mut self, id: &MessageId) -> Result<(), EngineError> {
-        if self.peer_inflight.remove(id) {
-            return Ok(());
+    /// Closes one of the peer's requests, saying whether it was a `BootNotification`.
+    fn take_peer_request(&mut self, id: &MessageId) -> Result<bool, EngineError> {
+        self.peer_inflight
+            .remove(id)
+            .ok_or_else(|| EngineError::NoSuchRequest(id.clone()))
+    }
+
+    /// Whether the queue takes one more message.
+    ///
+    /// Transaction messages and the rest are bounded separately, so an outage's worth of
+    /// meter values cannot refuse an `Authorize`, nor the other way round.
+    fn has_room(&self, transactional: bool) -> bool {
+        let queued = self
+            .queue
+            .iter()
+            .filter(|entry| entry.transactional == transactional)
+            .count();
+        queued < self.config.offline.max_queued
+    }
+
+    fn clear_boot_retry(&mut self) {
+        if self.boot_retry_at.take().is_some() {
+            self.outputs.push_back(Output::ClearTimer(Timer::BootRetry));
         }
-        Err(EngineError::NoSuchRequest(id.clone()))
     }
 
     /// Counts one unprompted message against the inbound rate. `true` when it is refused.
@@ -1649,8 +1844,8 @@ impl<S: MessageStore> Engine<S> {
             }
             Err(error) => {
                 self.outputs
-                    .push_back(Output::Violation(ProtocolViolation::StoreFailure {
-                        error: StoreError::new(format!("frame could not be serialized: {error}")),
+                    .push_back(Output::Violation(ProtocolViolation::UnserializableFrame {
+                        reason: error.to_string(),
                     }));
             }
         }
@@ -1693,28 +1888,17 @@ impl<S: MessageStore> Engine<S> {
                         .push_back(Output::Violation(ProtocolViolation::StoreFailure { error }));
                 }
             }
-            self.queue.push_front(Pending {
-                token: inflight.token,
-                action: inflight.action,
-                payload: inflight.payload,
-                kind: MessageKind::Call,
-                transactional: true,
-                attempts,
-                seq: inflight.seq,
-                not_before: Some(not_before),
-                triggered: inflight.triggered,
-                queue_when_offline: inflight.queue_when_offline,
-            });
+            self.requeue(inflight, attempts, Some(not_before));
             self.outputs.push_back(Output::SetTimer {
                 timer: Timer::TransactionRetry,
                 at: not_before,
             });
             return;
         }
-        let why = if inflight.transactional {
-            CallFailure::RetriesExhausted
-        } else {
-            why
+        let why = match why {
+            CallFailure::Rejected(_) => why,
+            _ if inflight.transactional => CallFailure::RetriesExhausted,
+            _ => why,
         };
         self.ack_store(inflight.seq);
         self.outputs.push_back(Output::Outcome(CallOutcome {
@@ -1723,6 +1907,23 @@ impl<S: MessageStore> Engine<S> {
             action: inflight.action,
             result: Err(why),
         }));
+    }
+
+    /// Puts a transaction message back at the head of the queue.
+    fn requeue(&mut self, inflight: InFlight, attempts: u32, not_before: Option<Instant>) {
+        self.queue.push_front(Pending {
+            token: inflight.token,
+            version: self.version,
+            action: inflight.action,
+            payload: inflight.payload,
+            kind: MessageKind::Call,
+            transactional: true,
+            attempts,
+            seq: inflight.seq,
+            not_before,
+            triggered: inflight.triggered,
+            queue_when_offline: inflight.queue_when_offline,
+        });
     }
 
     /// Whether the entry at `index` may go out right now.
@@ -1736,14 +1937,14 @@ impl<S: MessageStore> Engine<S> {
     /// overtake the queue, so that an `Authorize` is not held up behind a stuck meter value.
     fn eligible(&self, index: usize) -> bool {
         let entry = &self.queue[index];
-        if entry.not_before.is_some_and(|at| self.now < at) {
+        if entry.version != self.version || entry.not_before.is_some_and(|at| self.now < at) {
             return false;
         }
         if entry.transactional {
             let oldest = self
                 .queue
                 .iter()
-                .position(|other| other.transactional)
+                .position(|other| other.transactional && other.version == self.version)
                 .expect("this entry is transactional");
             if oldest != index {
                 return false;
@@ -1753,8 +1954,11 @@ impl<S: MessageStore> Engine<S> {
             return true;
         }
         // B02.FR.02 — before the CSMS accepts the station, only BootNotification and
-        // messages the CSMS explicitly asked for may be sent.
-        self.boot.allows_traffic() || entry.action == "BootNotification" || entry.triggered
+        // messages the CSMS explicitly asked for may be sent; B03.FR.02 — once Rejected, not
+        // even those.
+        self.boot.allows_traffic()
+            || entry.action == "BootNotification"
+            || (entry.triggered && self.boot != BootState::Rejected)
     }
 
     fn pump(&mut self) {
@@ -1861,16 +2065,14 @@ impl<S: MessageStore> Engine<S> {
         let Ok(answer) = serde_json::from_str::<BootAnswer<'_>>(payload.get()) else {
             return;
         };
-        let state = match answer.status {
-            "Accepted" => BootState::Accepted,
-            "Pending" => BootState::Pending,
-            "Rejected" => BootState::Rejected,
-            _ => return,
+        let Some(state) = answer.state() else {
+            return;
         };
         self.boot = state;
+        self.clear_boot_retry();
         self.outputs.push_back(Output::BootState(state));
 
-        if let Some(time) = answer.current_time {
+        if let Some(time) = answer.current_time() {
             if !outgoing {
                 self.outputs.push_back(Output::ClockSample(ClockSample {
                     csms_time: time,
@@ -1879,10 +2081,10 @@ impl<S: MessageStore> Engine<S> {
             }
         }
 
-        let interval = answer.interval.map(Duration::from_secs);
+        let interval = answer.interval();
         match state {
             BootState::Accepted => {
-                self.heartbeat_interval = interval.filter(|d| !d.is_zero());
+                self.heartbeat_interval = interval;
                 if !outgoing {
                     self.arm_heartbeat();
                     self.pump();
@@ -1891,9 +2093,7 @@ impl<S: MessageStore> Engine<S> {
             BootState::Pending | BootState::Rejected if !outgoing => {
                 // B02.FR.04 / FR.07 / FR.08: wait `interval` before retrying, or a
                 // locally chosen back-off when the CSMS said 0.
-                let wait = interval
-                    .filter(|d| !d.is_zero())
-                    .unwrap_or(self.config.boot_retry_fallback);
+                let wait = interval.unwrap_or(self.config.boot_retry_fallback);
                 let at = self.now.saturating_add(wait);
                 self.boot_retry_at = Some(at);
                 self.outputs.push_back(Output::SetTimer {
@@ -1910,22 +2110,27 @@ impl<S: MessageStore> Engine<S> {
         if action == "TriggerMessage" || action == "ExtendedTriggerMessage" {
             if let Ok(trigger) = serde_json::from_str::<TriggerRequest<'_>>(payload.get()) {
                 if let Some(requested) = trigger.requested_message {
-                    self.solicited.insert(requested.to_string());
-                    // 1.6 and 2.x both name the message, not the action, so a couple of
-                    // aliases are needed.
-                    if requested == "SignChargePointCertificate" {
-                        self.solicited.insert("SignCertificate".to_string());
-                    }
+                    // A trigger names a message, which is the action — except that every
+                    // `Sign…Certificate` trigger asks for a `SignCertificate`.
+                    let action =
+                        if requested.starts_with("Sign") && requested.ends_with("Certificate") {
+                            "SignCertificate"
+                        } else {
+                            requested
+                        };
+                    self.solicited.insert(action.to_string());
                 }
             }
         }
-        for follow_up in actions::solicited_by(self.version, action) {
+        for follow_up in actions::solicited_by(action) {
             self.solicited.insert((*follow_up).to_string());
         }
     }
 
     fn drain_complete(&self) -> bool {
-        self.inflight.is_none() && self.queue.is_empty()
+        self.inflight.is_none()
+            && self.peer_inflight.is_empty()
+            && !self.queue.iter().any(|entry| entry.version == self.version)
     }
 
     fn check_drain(&mut self) {

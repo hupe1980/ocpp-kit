@@ -85,6 +85,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS outbox (
         seq           INTEGER PRIMARY KEY AUTOINCREMENT,
+        version       TEXT    NOT NULL,
         action        TEXT    NOT NULL,
         payload       TEXT    NOT NULL,
         kind          TEXT    NOT NULL CHECK (kind IN ('call', 'send')),
@@ -135,9 +136,10 @@ fn insert(conn: &mut Connection, entry: &QueuedCall) -> Result<Seq, StoreError> 
         .map_err(db)?;
     let seq: i64 = tx
         .query_row(
-            "INSERT INTO outbox (action, payload, kind, attempts, transactional)
-             VALUES (?1, ?2, ?3, ?4, ?5) RETURNING seq",
+            "INSERT INTO outbox (version, action, payload, kind, attempts, transactional)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6) RETURNING seq",
             params![
+                entry.version.subprotocol(),
                 entry.action,
                 entry.payload.get(),
                 kind,
@@ -186,7 +188,7 @@ impl MessageStore for SqliteStore {
         let mut statement = self
             .conn
             .prepare(
-                "SELECT seq, action, payload, kind, attempts, transactional
+                "SELECT seq, version, action, payload, kind, attempts, transactional
                  FROM outbox ORDER BY seq",
             )
             .map_err(db)?;
@@ -197,14 +199,17 @@ impl MessageStore for SqliteStore {
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
-                    row.get::<_, u32>(4)?,
-                    row.get::<_, bool>(5)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, u32>(5)?,
+                    row.get::<_, bool>(6)?,
                 ))
             })
             .map_err(db)?;
         let mut pending = Vec::new();
         for row in rows {
-            let (seq, action, payload, kind, attempts, transactional) = row.map_err(db)?;
+            let (seq, version, action, payload, kind, attempts, transactional) = row.map_err(db)?;
+            let version = Version::from_subprotocol(&version)
+                .ok_or_else(|| StoreError::new(format!("stored version {version:?}")))?;
             let seq = Seq::try_from(seq).map_err(|_| StoreError::new("negative seq"))?;
             let payload = RawValue::from_string(payload).map_err(|error| {
                 StoreError::new(format!("stored payload {seq} is not JSON: {error}"))
@@ -217,6 +222,7 @@ impl MessageStore for SqliteStore {
             pending.push((
                 seq,
                 QueuedCall {
+                    version,
                     action,
                     payload,
                     kind,
@@ -295,6 +301,7 @@ fn transaction_event(transaction_id: &str, seq_no: u32) -> QueuedCall {
         r#"{{"eventType":"Updated","timestamp":"2026-11-07T12:00:00Z","triggerReason":"MeterValuePeriodic","seqNo":{seq_no},"transactionInfo":{{"transactionId":"{transaction_id}"}}}}"#
     );
     QueuedCall {
+        version: Version::V2_1,
         action: "TransactionEvent".into(),
         payload: RawValue::from_string(payload).expect("valid JSON"),
         kind: MessageKind::Call,

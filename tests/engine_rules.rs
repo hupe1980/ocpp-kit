@@ -12,6 +12,7 @@ use ocpp_kit::engine::{
 use ocpp_kit::message::MessageKind;
 use ocpp_kit::rpc::ErrorCode;
 use ocpp_kit::testkit::Recorder;
+use ocpp_kit::types::MessageId;
 
 /// The engine takes the driver's clock on every entry point. A test that is not
 /// exercising a timer supplies the origin and moves on.
@@ -664,6 +665,7 @@ fn a_durable_store_replays_what_a_power_cut_interrupted() {
     let mut store = MemStore::new();
     store
         .push(&ocpp_kit::engine::QueuedCall {
+            version: Version::V2_1,
             action: "TransactionEvent".into(),
             payload: tx_payload(4),
             kind: MessageKind::Call,
@@ -1619,6 +1621,7 @@ impl SharedStore {
         self.inner
             .borrow_mut()
             .push(&ocpp_kit::engine::QueuedCall {
+                version: Version::V2_1,
                 action: "TransactionEvent".into(),
                 payload: tx_payload(seq_no),
                 kind: MessageKind::Call,
@@ -2073,4 +2076,382 @@ fn a_deeply_nested_payload_does_not_end_the_session() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Delivery, registration and the drain
+// ---------------------------------------------------------------------------
+
+const ACCEPTED: &str =
+    r#"{"currentTime":"2024-01-01T00:00:00Z","interval":300,"status":"Accepted"}"#;
+
+/// The single frame the engine wants to send, or a panic naming what it sent instead.
+fn only_frame(engine: &mut Engine<MemStore>) -> String {
+    let mut frames = frames(engine);
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    frames.remove(0)
+}
+
+fn frames(engine: &mut Engine<MemStore>) -> Vec<String> {
+    engine
+        .drain()
+        .into_iter()
+        .filter_map(|output| match output {
+            Output::Transmit(text) => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
+fn outcomes(outputs: Vec<Output>) -> Vec<Result<(), CallFailure>> {
+    outputs
+        .into_iter()
+        .filter_map(|output| match output {
+            Output::Outcome(outcome) => Some(outcome.result.map(|_| ())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn boot_answered(status: &str, version: Version) -> Engine<MemStore> {
+    let mut engine = station(version);
+    engine
+        .call(NOW, "BootNotification", raw(r#"{"reason":"PowerUp"}"#))
+        .unwrap();
+    let id = frame_id(&only_frame(&mut engine));
+    engine.handle(
+        NOW,
+        Input::Received(&format!(
+            r#"[3,"{id}",{{"currentTime":"2024-01-01T00:00:00Z","interval":60,"status":"{status}"}}]"#
+        )),
+    );
+    engine.drain();
+    engine
+}
+
+#[test]
+fn a_call_error_on_a_transaction_message_is_retried_until_the_attempts_run_out() {
+    let mut engine = booted_station(Version::V2_1);
+    engine.drain();
+    engine.call(NOW, "TransactionEvent", tx_payload(0)).unwrap();
+    let mut now = NOW;
+    for attempt in 1..=3 {
+        let id = frame_id(&only_frame(&mut engine));
+        engine.handle(
+            now,
+            Input::Received(&format!(r#"[4,"{id}","InternalError","db down",{{}}]"#)),
+        );
+        let outcomes = outcomes(engine.drain());
+        if attempt < 3 {
+            assert!(outcomes.is_empty(), "attempt {attempt} is not the last");
+            assert_eq!(engine.store().len().unwrap(), 1);
+            now = Instant::from_millis(now.as_millis() + 180_000);
+            engine.handle(now, Input::Timeout);
+        } else {
+            assert!(
+                matches!(&outcomes[..], [Err(CallFailure::Rejected(error))] if error.code == ErrorCode::InternalError),
+                "the last failure says why: {outcomes:?}"
+            );
+        }
+    }
+    assert!(engine.store().is_empty().unwrap());
+}
+
+#[test]
+fn a_dropped_connection_costs_a_transaction_message_no_attempt_and_no_delay() {
+    let mut engine = booted_station(Version::V2_1);
+    engine.drain();
+    engine.call(NOW, "TransactionEvent", tx_payload(0)).unwrap();
+    for _ in 0..10 {
+        assert!(only_frame(&mut engine).contains("TransactionEvent"));
+        engine.handle(NOW, Input::Disconnected);
+        assert_eq!(outcomes(engine.drain()), []);
+        engine.handle(
+            NOW,
+            Input::Connected {
+                version: Version::V2_1,
+            },
+        );
+    }
+}
+
+#[test]
+fn only_the_answer_to_a_boot_notification_decides_the_boot_state() {
+    let mut csms = connected(Role::Csms, Version::V2_1);
+    csms.handle(
+        NOW,
+        Input::Received(r#"[2,"1","DataTransfer",{"vendorId":"x"}]"#),
+    );
+    csms.respond(
+        NOW,
+        &MessageId::from_wire("1"),
+        &raw(r#"{"status":"Rejected"}"#),
+    )
+    .unwrap();
+    assert_eq!(csms.boot_state(), BootState::Idle);
+
+    csms.handle(
+        NOW,
+        Input::Received(r#"[2,"2","BootNotification",{"reason":"PowerUp"}]"#),
+    );
+    csms.respond(
+        NOW,
+        &MessageId::from_wire("2"),
+        &raw(r#"{"status":"Pending"}"#),
+    )
+    .unwrap();
+    // A second BootNotification does not open the gate while it is unanswered.
+    csms.handle(
+        NOW,
+        Input::Received(r#"[2,"3","BootNotification",{"reason":"PowerUp"}]"#),
+    );
+    assert_eq!(csms.boot_state(), BootState::Pending);
+}
+
+#[test]
+fn a_boot_answer_with_odd_members_still_accepts_the_station() {
+    for (interval, seconds) in [("300.0", Some(300)), ("-1", None), ("\"x\"", None)] {
+        let mut engine = station(Version::V1_6);
+        engine.call(NOW, "BootNotification", raw("{}")).unwrap();
+        let id = frame_id(&only_frame(&mut engine));
+        engine.handle(
+            NOW,
+            Input::Received(&format!(
+                r#"[3,"{id}",{{"status":"Accepted","currentTime":"yesterday","interval":{interval}}}]"#
+            )),
+        );
+        assert_eq!(engine.boot_state(), BootState::Accepted);
+        assert_eq!(
+            engine.heartbeat_interval(),
+            seconds.map(Duration::from_secs)
+        );
+    }
+}
+
+#[test]
+fn an_accepted_station_is_not_sent_back_to_boot_by_an_old_retry_timer() {
+    let mut engine = boot_answered("Pending", Version::V2_1);
+    engine
+        .call(NOW, "BootNotification", raw(r#"{"reason":"Triggered"}"#))
+        .unwrap();
+    let id = frame_id(&only_frame(&mut engine));
+    engine.handle(NOW, Input::Received(&format!(r#"[3,"{id}",{ACCEPTED}]"#)));
+    engine.handle(Instant::from_millis(61_000), Input::Timeout);
+    assert_eq!(engine.boot_state(), BootState::Accepted);
+}
+
+#[test]
+fn a_rejected_station_sends_nothing_and_refuses_what_the_csms_starts() {
+    for (version, answered) in [(Version::V2_1, true), (Version::V1_6, false)] {
+        let mut engine = boot_answered("Rejected", version);
+        engine
+            .call_with(
+                NOW,
+                "StatusNotification",
+                raw("{}"),
+                CallOptions::triggered(),
+            )
+            .unwrap();
+        assert!(frames(&mut engine).is_empty(), "not even when triggered");
+
+        engine.handle(
+            NOW,
+            Input::Received(r#"[2,"r","TriggerMessage",{"requestedMessage":"Heartbeat"}]"#),
+        );
+        let outputs = engine.drain();
+        assert!(!outputs.iter().any(|o| matches!(o, Output::Request(_))));
+        let answers: Vec<_> = outputs
+            .iter()
+            .filter(|o| matches!(o, Output::Transmit(text) if text.contains("SecurityError")))
+            .collect();
+        assert_eq!(answers.len(), usize::from(answered), "{version}");
+    }
+}
+
+#[test]
+fn a_full_queue_never_holds_back_the_boot_notification_or_the_other_class() {
+    let mut engine = Engine::new(
+        EngineConfig::new(Role::ChargingStation, Version::V2_1).with_offline(OfflinePolicy {
+            max_queued: 1,
+            queue_all_messages: false,
+        }),
+    );
+    for seq in 0..2 {
+        engine
+            .call(NOW, "TransactionEvent", tx_payload(seq))
+            .unwrap();
+    }
+    assert_eq!(outcomes(engine.drain()), [Err(CallFailure::QueueFull)]);
+    engine.handle(
+        NOW,
+        Input::Connected {
+            version: Version::V2_1,
+        },
+    );
+    engine
+        .call(NOW, "BootNotification", raw(r#"{"reason":"PowerUp"}"#))
+        .unwrap();
+    let id = frame_id(&only_frame(&mut engine));
+    engine.call(NOW, "Heartbeat", raw("{}")).unwrap();
+    assert!(outcomes(engine.drain()).is_empty(), "room of its own");
+    engine.handle(NOW, Input::Received(&format!(r#"[3,"{id}",{ACCEPTED}]"#)));
+    assert!(only_frame(&mut engine).contains("TransactionEvent"));
+}
+
+#[test]
+fn a_message_of_another_version_waits_for_a_connection_that_speaks_it() {
+    let mut engine = booted_station(Version::V2_1);
+    engine.drain();
+    engine.handle(NOW, Input::Disconnected);
+    engine.call(NOW, "TransactionEvent", tx_payload(0)).unwrap();
+    engine.drain();
+    engine.handle(
+        NOW,
+        Input::Connected {
+            version: Version::V1_6,
+        },
+    );
+    let outputs = engine.drain();
+    assert!(!outputs.iter().any(|o| matches!(o, Output::Transmit(_))));
+    assert!(outputs.iter().any(|o| matches!(
+        o,
+        Output::Violation(ProtocolViolation::HeldForOtherVersion { count: 1 })
+    )));
+    // It does not block the new version's own transaction messages.
+    engine.call(NOW, "StartTransaction", raw("{}")).unwrap();
+    assert!(only_frame(&mut engine).contains("StartTransaction"));
+    engine.handle(NOW, Input::Disconnected);
+    engine.handle(
+        NOW,
+        Input::Connected {
+            version: Version::V2_1,
+        },
+    );
+    assert!(only_frame(&mut engine).contains("TransactionEvent"));
+}
+
+#[test]
+fn a_drain_waits_for_the_answers_the_peer_is_owed() {
+    let mut csms = connected(Role::Csms, Version::V2_1);
+    csms.handle(NOW, Input::Received(r#"[2,"1","Heartbeat",{}]"#));
+    csms.drain();
+    csms.shutdown(NOW, Instant::from_millis(10_000));
+    assert!(!csms.drain().iter().any(|o| matches!(o, Output::Close(_))));
+    csms.respond(
+        NOW,
+        &MessageId::from_wire("1"),
+        &raw(r#"{"currentTime":"2024-01-01T00:00:00Z"}"#),
+    )
+    .unwrap();
+    assert!(
+        csms.drain()
+            .iter()
+            .any(|o| matches!(o, Output::Close(CloseReason::Drained)))
+    );
+}
+
+#[test]
+fn cancelling_what_the_queue_waits_for_lets_the_rest_go() {
+    let mut engine = booted_station(Version::V2_1);
+    engine.drain();
+    let first = engine.call(NOW, "TransactionEvent", tx_payload(0)).unwrap();
+    engine.call(NOW, "TransactionEvent", tx_payload(1)).unwrap();
+    engine.drain();
+    // The first times out and waits for its retry; the second waits behind it.
+    engine.handle(Instant::from_millis(30_000), Input::Timeout);
+    engine.drain();
+    assert!(engine.cancel(Instant::from_millis(30_000), first));
+    assert!(only_frame(&mut engine).contains(r#""seqNo":1"#));
+}
+
+#[test]
+fn an_unreadable_answer_ends_the_call_at_once() {
+    let mut engine = booted_station(Version::V2_1);
+    engine.drain();
+    engine.call(NOW, "Heartbeat", raw("{}")).unwrap();
+    let id = frame_id(&only_frame(&mut engine));
+    engine.handle(NOW, Input::Received(&format!(r#"[3,"{id}"]"#)));
+    assert_eq!(
+        outcomes(engine.drain()),
+        [Err(CallFailure::UnreadableAnswer)]
+    );
+}
+
+#[test]
+fn a_broken_send_or_error_frame_is_not_answered() {
+    let mut engine = connected(Role::Csms, Version::V2_1);
+    for frame in [
+        r#"[6,"1",5,{}]"#,
+        r#"[4,"1",5,"",{}]"#,
+        r#"[5,"1",5,"",{}]"#,
+    ] {
+        engine.handle(NOW, Input::Received(frame));
+        assert!(frames(&mut engine).is_empty(), "{frame}");
+    }
+    engine.handle(NOW, Input::Received(r#"[2,"1",5,{}]"#));
+    assert!(only_frame(&mut engine).starts_with(r#"[4,"1""#));
+}
+
+#[test]
+fn every_certificate_trigger_licenses_a_sign_certificate() {
+    for trigger in [
+        "SignChargingStationCertificate",
+        "SignV2GCertificate",
+        "SignV2G20Certificate",
+        "SignCombinedCertificate",
+    ] {
+        let mut csms = connected(Role::Csms, Version::V2_1);
+        csms.handle(
+            NOW,
+            Input::Received(r#"[2,"b","BootNotification",{"reason":"PowerUp"}]"#),
+        );
+        csms.respond(
+            NOW,
+            &MessageId::from_wire("b"),
+            &raw(r#"{"status":"Pending"}"#),
+        )
+        .unwrap();
+        csms.call(
+            NOW,
+            "TriggerMessage",
+            raw(&format!(r#"{{"requestedMessage":"{trigger}"}}"#)),
+        )
+        .unwrap();
+        csms.drain();
+        csms.handle(
+            NOW,
+            Input::Received(r#"[2,"s","SignCertificate",{"csr":"x"}]"#),
+        );
+        assert!(
+            csms.drain().iter().any(|o| matches!(o, Output::Request(_))),
+            "{trigger}"
+        );
+    }
+}
+
+#[test]
+fn the_heartbeat_interval_can_be_changed_while_running() {
+    let mut engine = Engine::new(EngineConfig::new(Role::ChargingStation, Version::V2_1));
+    engine.handle(
+        NOW,
+        Input::Connected {
+            version: Version::V2_1,
+        },
+    );
+    engine
+        .call(NOW, "BootNotification", raw(r#"{"reason":"PowerUp"}"#))
+        .unwrap();
+    let id = frame_id(&only_frame(&mut engine));
+    engine.handle(NOW, Input::Received(&format!(r#"[3,"{id}",{ACCEPTED}]"#)));
+    engine.drain();
+    engine.set_heartbeat_interval(NOW, Some(Duration::from_secs(5)));
+    engine.handle(Instant::from_millis(5_000), Input::Timeout);
+    assert!(only_frame(&mut engine).contains("Heartbeat"));
+    engine.set_heartbeat_interval(Instant::from_millis(5_000), None);
+    assert!(
+        engine
+            .drain()
+            .iter()
+            .any(|o| matches!(o, Output::ClearTimer(Timer::Heartbeat)))
+    );
 }

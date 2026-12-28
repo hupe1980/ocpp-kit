@@ -101,7 +101,7 @@ async fn start_csms(
         .bind(listener.local_addr().unwrap())
         .versions([Version::V2_1, Version::V2_0_1])
         .authenticate(authenticator)
-        .handler(ArcHandler(handler))
+        .handler(handler)
         .ping_interval(None)
         .build()
         .unwrap();
@@ -110,19 +110,6 @@ async fn start_csms(
         let _ = csms.serve_on(listener).await;
     });
     (port, handle)
-}
-
-/// Lets a test keep a reference to the handler it installed.
-struct ArcHandler<H>(Arc<H>);
-
-impl<H: Handler> Handler for ArcHandler<H> {
-    fn on_request(
-        &self,
-        ctx: Ctx,
-        request: IncomingRequest,
-    ) -> BoxFuture<'_, Result<Box<RawValue>, CallError>> {
-        self.0.on_request(ctx, request)
-    }
 }
 
 fn station(port: u16, identity: &str) -> Handle {
@@ -287,7 +274,7 @@ async fn a_station_and_a_csms_with_no_common_version_close_cleanly() {
         // The CSMS speaks only 2.1.
         .versions([Version::V2_1])
         .authenticate(accept_all)
-        .handler(ArcHandler(handler))
+        .handler(handler)
         .ping_interval(None)
         .build()
         .unwrap();
@@ -330,7 +317,7 @@ async fn a_local_controller_is_invisible_to_the_csms() {
     let lc_port = lc_listener.local_addr().unwrap().port();
     let controller = LocalController::builder()
         .bind(lc_listener.local_addr().unwrap())
-        .upstream(format!("ws://127.0.0.1:{csms_port}/ocpp"))
+        .upstream(format!("ws://127.0.0.1:{csms_port}"))
         // Local load management: the site controller owns SetChargingProfile.
         .relay(
             |_: &Identity, direction: Direction, frame: &ocpp_kit::rpc::Frame<'_>| {
@@ -364,7 +351,7 @@ async fn a_local_controller_is_invisible_to_the_csms() {
 
     // The CSMS sees the station under its own identity, as §6.2 requires.
     let identity = Identity::new("CS-BEHIND-LC").unwrap();
-    assert!(csms.session(&identity).await.is_some());
+    assert!(csms.session(&identity).is_some());
 
     // A CSMS call the Local Controller claims is answered locally, without reaching the
     // station.
@@ -480,7 +467,7 @@ async fn a_station_fails_over_to_its_next_network_configuration_slot() {
 
     let identity = Identity::new("CS-FAILOVER").unwrap();
     assert!(
-        csms.session(&identity).await.is_some(),
+        csms.session(&identity).is_some(),
         "it arrived over the fallback slot"
     );
 
@@ -511,7 +498,7 @@ async fn a_reconnecting_station_stays_reachable_after_it_supersedes_itself() {
         .bind(listener.local_addr().unwrap())
         .versions([Version::V2_1])
         .authenticate(accept_all)
-        .handler(ArcHandler(handler))
+        .handler(handler)
         .ping_interval(None)
         // A short drain so the superseded session is definitely gone — and has had its
         // chance to remove the wrong entry — well inside the window checked below.
@@ -538,8 +525,8 @@ async fn a_reconnecting_station_stays_reachable_after_it_supersedes_itself() {
     // Long enough that the superseded session's teardown has certainly run.
     tokio::time::sleep(Duration::from_millis(500)).await;
     for _ in 0..40 {
-        if csms.sessions().await.contains(&identity) {
-            let session = csms.session(&identity).await.expect("a live session");
+        if csms.sessions().contains(&identity) {
+            let session = csms.session(&identity).expect("a live session");
             let reset = session.call(v2_1::ResetRequest::new(v2_1::ResetEnum::Immediate));
             if tokio::time::timeout(Duration::from_secs(2), reset)
                 .await
@@ -568,7 +555,7 @@ async fn a_connection_that_stops_answering_pings_is_closed() {
         .bind(listener.local_addr().unwrap())
         .versions([Version::V2_1])
         .authenticate(accept_all)
-        .handler(ArcHandler(handler))
+        .handler(handler)
         .keepalive(
             ocpp_kit::transport::Keepalive::every(Duration::from_millis(50))
                 .with_timeout(Duration::from_millis(150)),
@@ -607,7 +594,10 @@ async fn a_connection_that_stops_answering_pings_is_closed() {
 
     let closed = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(SessionEvent::Closed { identity, reason }) = closed.recv().await {
+            if let Some(SessionEvent::Closed {
+                identity, reason, ..
+            }) = closed.recv().await
+            {
                 return (identity, reason);
             }
         }
@@ -640,7 +630,7 @@ async fn a_local_controller_ends_a_leg_that_stops_answering_pings() {
     let lc_port = lc_listener.local_addr().unwrap().port();
     let controller = LocalController::builder()
         .bind(lc_listener.local_addr().unwrap())
-        .upstream(format!("ws://127.0.0.1:{csms_port}/ocpp"))
+        .upstream(format!("ws://127.0.0.1:{csms_port}"))
         .keepalive(
             ocpp_kit::transport::Keepalive::every(Duration::from_millis(50))
                 .with_timeout(Duration::from_millis(150)),
@@ -728,7 +718,7 @@ async fn a_local_controller_refuses_bad_upgrades_and_drops_silent_connections() 
     let controller = LocalController::builder()
         .bind(lc_listener.local_addr().unwrap())
         // Never reached: every request below is refused before the upstream connect.
-        .upstream("ws://127.0.0.1:9/ocpp")
+        .upstream("ws://127.0.0.1:9")
         .handshake_timeout(Duration::from_millis(200))
         .max_pending_handshakes(1)
         .build()
@@ -995,10 +985,7 @@ async fn what_the_authenticator_resolved_reaches_the_handler_and_the_handle() {
     // And the CSMS-side handle carries it too, so code that calls *out* to a station sees the
     // same resolution as code answering a call from one.
     let identity = Identity::new("CS-0001").unwrap();
-    let to_station = csms_handle
-        .session(&identity)
-        .await
-        .expect("a connected station");
+    let to_station = csms_handle.session(&identity).expect("a connected station");
     assert_eq!(
         to_station
             .session::<ChargePoint>()
@@ -1089,9 +1076,7 @@ async fn repairs_reach_the_csms_event_stream() {
         .versions([Version::V2_1])
         .authenticate(accept_all)
         .decode_options_for(|_| DecodeOptions::lenient())
-        .handler(ArcHandler(Arc::new(CsmsSide::new(
-            v2_1::RegistrationStatus::Accepted,
-        ))))
+        .handler(Arc::new(CsmsSide::new(v2_1::RegistrationStatus::Accepted)))
         .ping_interval(None)
         .build()
         .unwrap();
@@ -1120,7 +1105,7 @@ async fn repairs_reach_the_csms_event_stream() {
 
     let repaired = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(SessionEvent::Repaired {
+            if let Some(SessionEvent::Repaired {
                 identity,
                 action,
                 repairs,
@@ -1153,7 +1138,7 @@ async fn sessions_report_compression_and_the_peers_close_frame() {
 
     let compressed = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(SessionEvent::Opened { compressed, .. }) = fleet.recv().await {
+            if let Some(SessionEvent::Opened { compressed, .. }) = fleet.recv().await {
                 return compressed;
             }
         }
@@ -1163,13 +1148,14 @@ async fn sessions_report_compression_and_the_peers_close_frame() {
     assert!(compressed, "both ends offer permessage-deflate by default");
 
     let identity = Identity::new("CS-ZIP01").unwrap();
-    let session = csms.session(&identity).await.expect("a session");
+    let session = csms.session(&identity).expect("a session");
     let mut events = session.events();
+    station.wait_connected().await.unwrap();
     station.shutdown(Duration::from_secs(2)).await;
 
     let peer_close = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(ocpp_kit::transport::Event::Disconnected {
+            if let Some(ocpp_kit::transport::Event::Disconnected {
                 reason: ocpp_kit::transport::DisconnectReason::PeerClosed(peer_close),
             }) = events.recv().await
             {
@@ -1237,11 +1223,11 @@ async fn switching_network_profile_requires_a_new_boot_notification() {
     let reopened = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             match events.recv().await {
-                Ok(ocpp_kit::transport::Event::BootState(ocpp_kit::engine::BootState::Idle)) => {
+                Some(ocpp_kit::transport::Event::BootState(ocpp_kit::engine::BootState::Idle)) => {
                     break;
                 }
-                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                Err(error) => panic!("events ended: {error}"),
+                Some(_) => {}
+                None => panic!("events ended"),
             }
         }
     })
@@ -1321,6 +1307,7 @@ async fn a_station_with_store_poll_sends_what_another_process_queued() {
     store
         .clone()
         .push(&ocpp_kit::engine::QueuedCall {
+            version: Version::V2_1,
             action: "TransactionEvent".into(),
             payload: RawValue::from_string(
                 r#"{"eventType":"Updated","timestamp":"2026-11-07T12:00:00Z","triggerReason":"MeterValuePeriodic","seqNo":1,"transactionInfo":{"transactionId":"tx-meter"}}"#
@@ -1387,9 +1374,7 @@ async fn start_csms_with(
         .bind(listener.local_addr().unwrap())
         .versions([Version::V2_1])
         .authenticate(accept_all)
-        .handler(ArcHandler(Arc::new(CsmsSide::new(
-            v2_1::RegistrationStatus::Accepted,
-        ))));
+        .handler(Arc::new(CsmsSide::new(v2_1::RegistrationStatus::Accepted)));
     let csms = configure(builder).build().unwrap();
     let handle = csms.handle();
     tokio::spawn(async move {
@@ -1399,12 +1384,12 @@ async fn start_csms_with(
 }
 
 async fn closed_reason(
-    events: &mut tokio::sync::broadcast::Receiver<SessionEvent>,
+    events: &mut ocpp_kit::transport::Events<SessionEvent>,
     within: Duration,
 ) -> Option<ocpp_kit::transport::DisconnectReason> {
     tokio::time::timeout(within, async {
         loop {
-            if let Ok(SessionEvent::Closed { reason, .. }) = events.recv().await {
+            if let Some(SessionEvent::Closed { reason, .. }) = events.recv().await {
                 return reason;
             }
         }
@@ -1471,11 +1456,7 @@ async fn without_an_idle_timeout_a_silent_station_stays() {
             .is_none(),
         "no idle close when none was configured"
     );
-    assert!(
-        csms.session(&Identity::new("CS-QUIET").unwrap())
-            .await
-            .is_some()
-    );
+    assert!(csms.session(&Identity::new("CS-QUIET").unwrap()).is_some());
     pongs.abort();
 }
 
@@ -1505,11 +1486,7 @@ async fn a_station_that_talks_is_never_idle() {
             .is_none(),
         "a station sending every T/2 stays connected"
     );
-    assert!(
-        csms.session(&Identity::new("CS-CHATTY").unwrap())
-            .await
-            .is_some()
-    );
+    assert!(csms.session(&Identity::new("CS-CHATTY").unwrap()).is_some());
 }
 
 /// The rate over a real socket: the burst reaches the handler, the rest is answered
@@ -1552,7 +1529,8 @@ async fn a_flooding_station_is_answered_security_error_and_reported_once() {
     assert_eq!((served, refused), (3, 17));
 
     let mut reports = 0;
-    while let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(200), events.recv()).await
+    while let Ok(Some(event)) =
+        tokio::time::timeout(Duration::from_millis(200), events.recv()).await
     {
         if let SessionEvent::RateLimited { identity } = event {
             assert_eq!(identity.as_str(), "CS-FLOOD");
@@ -1563,7 +1541,7 @@ async fn a_flooding_station_is_answered_security_error_and_reported_once() {
 }
 
 // ---------------------------------------------------------------------------
-// Mixed profiles on one listener: ServerTls::with_optional_client_auth
+// Mixed profiles on one listener: allow_missing_client_certificate
 // ---------------------------------------------------------------------------
 
 #[cfg(feature = "rustls")]
@@ -1587,12 +1565,14 @@ mod mixed_profiles {
         let (seen_tx, seen) = mpsc::unbounded_channel();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let tls = ServerTls::with_optional_client_auth(
-            fixture("csms.pem"),
-            fixture("csms.key"),
-            fixture("ca.pem"),
-        )
-        .unwrap();
+        let tls = ServerTls::builder()
+            .certificate(fixture("csms.pem"), fixture("csms.key"))
+            .unwrap()
+            .client_roots(fixture("ca.pem"))
+            .unwrap()
+            .allow_missing_client_certificate()
+            .build()
+            .unwrap();
         let csms = Csms::builder()
             .bind(listener.local_addr().unwrap())
             .versions([Version::V2_1])
@@ -1618,9 +1598,7 @@ mod mixed_profiles {
                     AuthOutcome::accept()
                 }
             })
-            .handler(ArcHandler(Arc::new(CsmsSide::new(
-                v2_1::RegistrationStatus::Accepted,
-            ))))
+            .handler(Arc::new(CsmsSide::new(v2_1::RegistrationStatus::Accepted)))
             .ping_interval(None)
             .build()
             .unwrap();
@@ -1661,22 +1639,24 @@ mod mixed_profiles {
     }
 
     async fn opened_within(
-        events: &mut tokio::sync::broadcast::Receiver<SessionEvent>,
+        events: &mut ocpp_kit::transport::Events<SessionEvent>,
         within: Duration,
     ) -> Option<String> {
         tokio::time::timeout(within, async {
             loop {
                 match events.recv().await {
-                    Ok(SessionEvent::Opened { identity, .. }) => return Some(identity.to_string()),
-                    Ok(SessionEvent::Refused { reason, .. }) => {
+                    Some(SessionEvent::Opened { identity, .. }) => {
+                        return Some(identity.to_string());
+                    }
+                    Some(SessionEvent::Refused { reason, .. }) => {
                         return Some(match (reason.status(), &reason) {
                             (Some(status), _) => format!("refused {status}"),
                             (None, Refusal::Failed(_)) => "refused: handshake failed".into(),
                             (None, _) => format!("refused: {reason}"),
                         });
                     }
-                    Ok(_) => {}
-                    Err(_) => return None,
+                    Some(_) => {}
+                    None => return None,
                 }
             }
         })
@@ -1685,7 +1665,7 @@ mod mixed_profiles {
         .flatten()
     }
 
-    async fn opened(events: &mut tokio::sync::broadcast::Receiver<SessionEvent>) -> Option<String> {
+    async fn opened(events: &mut ocpp_kit::transport::Events<SessionEvent>) -> Option<String> {
         opened_within(events, Duration::from_secs(5)).await
     }
 
@@ -1841,9 +1821,7 @@ mod edge {
                         _ => AuthOutcome::accept(),
                     }
                 })
-                .handler(ArcHandler(Arc::new(CsmsSide::new(
-                    v2_1::RegistrationStatus::Accepted,
-                ))))
+                .handler(Arc::new(CsmsSide::new(v2_1::RegistrationStatus::Accepted)))
                 .ping_interval(None),
         )
         .build()
@@ -1856,7 +1834,7 @@ mod edge {
     }
 
     async fn next_refusal(
-        events: &mut tokio::sync::broadcast::Receiver<SessionEvent>,
+        events: &mut ocpp_kit::transport::Events<SessionEvent>,
     ) -> (Option<Identity>, Refusal) {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -1872,7 +1850,7 @@ mod edge {
         .expect("a refusal arrived")
     }
 
-    async fn next_opened(events: &mut tokio::sync::broadcast::Receiver<SessionEvent>) -> Version {
+    async fn next_opened(events: &mut ocpp_kit::transport::Events<SessionEvent>) -> Version {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 match events.recv().await.unwrap() {
@@ -2038,7 +2016,7 @@ mod edge {
             .unwrap();
         assert_eq!(next_opened(&mut fleet).await, Version::V2_1);
         let identity = Identity::new("CS-ENDS").unwrap();
-        let session = csms.session(&identity).await.unwrap();
+        let session = csms.session(&identity).unwrap();
 
         session.shutdown(Duration::from_secs(1)).await;
         let at_csms = tokio::time::timeout(Duration::from_secs(5), session.closed())
@@ -2291,20 +2269,27 @@ mod edge {
         assert_eq!((identity, reason.status()), (None, None));
         drop(silent);
 
-        // Not a GET: 405 with Allow, and none of the peer's bytes in the reason.
-        let answer = raw(port, "\x1b[31mPOST /ocpp/CS-ANY HTTP/1.1\r\n\r\n").await;
-        let answer = String::from_utf8_lossy(&answer);
-        assert!(
-            answer.starts_with("HTTP/1.1 405 ") && answer.contains("Allow: GET\r\n"),
-            "{answer}"
-        );
-        let (_, reason) = next_refusal(&mut fleet).await;
-        assert!(
-            matches!(reason, Refusal::BadUpgrade(UpgradeDefect::MethodNotAllowed)),
-            "{reason}"
-        );
-        let line = reason.to_string();
-        assert!(!line.contains('\x1b') && !line.contains("POST"), "{line:?}");
+        // Not a GET: 405 with Allow. A method that is no token is malformed. Neither puts the
+        // peer's bytes into the reason.
+        for (method, status, expected) in [
+            ("POST", "405", UpgradeDefect::MethodNotAllowed),
+            ("\x1b[31mPOST", "400", UpgradeDefect::MalformedRequest),
+        ] {
+            let answer = raw(port, &format!("{method} /ocpp/CS-ANY HTTP/1.1\r\n\r\n")).await;
+            let answer = String::from_utf8_lossy(&answer);
+            assert!(
+                answer.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{answer}"
+            );
+            assert_eq!(answer.contains("Allow: GET\r\n"), status == "405");
+            let (_, reason) = next_refusal(&mut fleet).await;
+            assert!(
+                matches!(reason, Refusal::BadUpgrade(d) if d == expected),
+                "{reason}"
+            );
+            let line = reason.to_string();
+            assert!(!line.contains('\x1b') && !line.contains("POST"), "{line:?}");
+        }
 
         // A TCP health probe — connect, close — is not a refusal.
         drop(TcpStream::connect(("127.0.0.1", port)).await.unwrap());
@@ -2355,8 +2340,8 @@ mod edge {
         );
     }
 
-    /// SR-005: refusals ride the bounded fleet channel; a subscriber that does not read is told
-    /// it lagged, and the stream keeps flowing.
+    /// SR-005: refusals ride the bounded fleet channel; a subscriber that does not read can
+    /// see how many it missed, and the stream keeps flowing.
     #[tokio::test]
     async fn edge_a_refusal_flood_lags_a_slow_subscriber_without_growing() {
         let (port, csms) = pinning_csms(|b| b.max_connections(0)).await;
@@ -2364,10 +2349,11 @@ mod edge {
         for _ in 0..1_100 {
             raw(port, &upgrade("CS-ANY", "ocpp2.1", "CS-ANY", PASSWORD)).await;
         }
-        match idle.recv().await {
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => assert!(missed > 0),
-            other => panic!("expected a lag notice, got {other:?}"),
-        }
+        assert!(matches!(
+            idle.recv().await,
+            Some(SessionEvent::Refused { .. })
+        ));
+        assert!(idle.missed() > 0);
         let mut fresh = csms.events();
         raw(port, &upgrade("CS-ANY", "ocpp2.1", "CS-ANY", PASSWORD)).await;
         assert!(matches!(

@@ -461,3 +461,30 @@ fn der_controls_the_check_accepts_are_schema_valid_and_it_refuses_what_the_schem
     schema_check_action("SetDERControl", false, &refused);
     assert!(matches!(check(&refused), Err(DerRule::WrongYUnit { .. })));
 }
+
+/// 1.6 §7.13: a rate "accepts at most one digit fraction". The schema refuses more, and a profile
+/// is cut to it without raising a limit or lowering what the EV needs.
+#[test]
+fn a_1_6_rate_has_one_decimal() {
+    use ocpp_kit::smart_charging::{Period, Profile, ProfileKind, Purpose, RateUnit, Schedule};
+    use ocpp_kit::{decimal, v1_6};
+
+    let mut schedule = Schedule::new(1, RateUnit::A, vec![Period::new(0, decimal!(10.724))]);
+    schedule.min_charging_rate = Some(decimal!(6.01));
+    let profile = Profile::new(
+        1,
+        0,
+        Purpose::TxDefaultProfile,
+        ProfileKind::Relative,
+        schedule,
+    );
+    let request = profile.set_request_v1_6().unwrap();
+    let wire = &request.cs_charging_profiles.charging_schedule;
+    assert_eq!(wire.charging_schedule_period[0].limit, decimal!(10.7));
+    assert_eq!(wire.min_charging_rate, Some(decimal!(6.1)));
+
+    let json = serde_json::to_string(&request).unwrap();
+    let decode = ocpp_kit::decode::from_str::<v1_6::SetChargingProfileRequest>;
+    assert!(decode(&json).is_ok());
+    assert!(decode(&json.replace("10.7", "10.75")).is_err());
+}

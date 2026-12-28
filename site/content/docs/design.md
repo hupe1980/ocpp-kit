@@ -9,8 +9,7 @@ The trade-offs behind the shape of the crate, and the boundaries of what it is f
 ## Decisions
 
 **One crate, many features.** Separate `-types` / `-rpc` / `-tokio` crates drift out of step
-with each other, and a version skew between them is the kind of bug that only appears at a
-customer site. The cost is compile time for types-only users, kept down by leaving tokio, TLS
+with each other. The cost is compile time for types-only users, kept down by leaving tokio, TLS
 and the domain blocks out of the default feature set.
 
 **Generated code is committed; no `build.rs`.** Building needs neither the schemas nor a
@@ -42,7 +41,7 @@ configuration models. No `native-tls`. `aws-lc-rs` adds post-quantum key exchang
 of a C compiler at build time.
 
 **Leniency is a bounded repair loop.** The strict parse runs first; only on failure is the
-offending member rewritten — identified by path — and the parse retried, up to `max_repairs`.
+offending member rewritten — identified by path — and the parse retried, at most 32 times.
 Conforming traffic pays exactly one strict parse. See [interop](@/docs/interop.md).
 
 ## What this crate is not

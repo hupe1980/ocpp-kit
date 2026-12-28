@@ -129,7 +129,7 @@ mod peers {
         let identity = station.identity().clone();
         let session = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if let Some(session) = csms.handle().session(&identity).await {
+                if let Some(session) = csms.handle().session(&identity) {
                     return session;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;

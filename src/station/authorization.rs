@@ -6,11 +6,12 @@
 //! operator-managed), then the authorization cache (it is a memory of what the CSMS said
 //! before), and only then the CSMS itself.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
+use super::name;
 use crate::types::DateTime;
 
 /// The verdict on an `IdToken` (`AuthorizationStatusEnumType`, and 1.6's
@@ -30,6 +31,14 @@ pub enum AuthorizationStatus {
     Invalid,
     /// The token is not known here.
     Unknown,
+    /// 2.x: the token is valid and the driver's credit is not enough to charge.
+    NoCredit,
+    /// 2.x: the token is valid and not for this type of EVSE.
+    NotAllowedTypeEVSE,
+    /// 2.x: the token is valid and not for this location.
+    NotAtThisLocation,
+    /// 2.x: the token is valid and not for this location at this time.
+    NotAtThisTime,
 }
 
 impl AuthorizationStatus {
@@ -43,6 +52,10 @@ impl AuthorizationStatus {
             AuthorizationStatus::Expired => "Expired",
             AuthorizationStatus::Invalid => "Invalid",
             AuthorizationStatus::Unknown => "Unknown",
+            AuthorizationStatus::NoCredit => "NoCredit",
+            AuthorizationStatus::NotAllowedTypeEVSE => "NotAllowedTypeEVSE",
+            AuthorizationStatus::NotAtThisLocation => "NotAtThisLocation",
+            AuthorizationStatus::NotAtThisTime => "NotAtThisTime",
         }
     }
 }
@@ -57,10 +70,12 @@ impl fmt::Display for AuthorizationStatus {
 ///
 /// C01.FR.25: "Two `IdTokenType` elements are considered to be equal when they have the same
 /// value for the fields `idToken.idToken` and `idToken.type`"; `additionalInfo` is not
-/// compared.
+/// compared. Both compare without case, as `idToken` and the 1.6 `idTag` are case-insensitive
+/// types: `04a2b9` is the card `04A2B9`. The spelling is kept as it came.
+///
 /// The same RFID UID presented as `ISO14443` and as `Local` is two tokens. 1.6 has only the
 /// `idTag`, so its tokens have no type ([`IdToken::tag`]).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug)]
 pub struct IdToken {
     /// `idToken.idToken` (2.x) or the `idTag` (1.6).
     pub value: String,
@@ -68,7 +83,19 @@ pub struct IdToken {
     pub kind: Option<String>,
 }
 
+name::caseless!(IdToken, |token, state| {
+    name::hash(&token.value, state);
+    if let Some(kind) = &token.kind {
+        name::hash(kind, state);
+    }
+});
+
 impl IdToken {
+    fn compare(&self, other: &Self) -> core::cmp::Ordering {
+        name::compare(&self.value, &other.value)
+            .then_with(|| name::compare_optional(self.kind.as_deref(), other.kind.as_deref()))
+    }
+
     /// A 2.x token of the given type.
     #[must_use]
     pub fn new(value: impl Into<String>, kind: impl Into<String>) -> Self {
@@ -90,7 +117,9 @@ impl IdToken {
     /// Whether this is a `Central` token, which is never cached (C05.FR.02).
     #[must_use]
     pub fn is_central(&self) -> bool {
-        self.kind.as_deref() == Some("Central")
+        self.kind
+            .as_deref()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("Central"))
     }
 }
 
@@ -103,7 +132,10 @@ impl fmt::Display for IdToken {
     }
 }
 
-/// What is known about one `IdToken`.
+/// What decides whether one `IdToken` may charge.
+///
+/// `chargingPriority`, `language2` and `personalMessage` of the 2.x `IdTokenInfoType` are not
+/// kept: a station that uses them (C10.FR.14) stores them beside this.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IdTokenInfo {
     /// The verdict.
@@ -115,18 +147,15 @@ pub struct IdTokenInfo {
     pub group_id: Option<String>,
     /// The language to show messages in.
     pub language: Option<String>,
+    /// The EVSEs the token may charge at (`evseId`); empty is all of them.
+    pub evse_ids: Vec<u32>,
 }
 
 impl IdTokenInfo {
     /// An accepted token with no further constraints.
     #[must_use]
     pub fn accepted() -> Self {
-        Self {
-            status: AuthorizationStatus::Accepted,
-            expires: None,
-            group_id: None,
-            language: None,
-        }
+        Self::new(AuthorizationStatus::Accepted)
     }
 
     /// A token with the given verdict.
@@ -137,6 +166,7 @@ impl IdTokenInfo {
             expires: None,
             group_id: None,
             language: None,
+            evse_ids: Vec::new(),
         }
     }
 
@@ -152,6 +182,19 @@ impl IdTokenInfo {
     pub fn in_group(mut self, group_id: impl Into<String>) -> Self {
         self.group_id = Some(group_id.into());
         self
+    }
+
+    /// Limits the token to some of the station's EVSEs.
+    #[must_use]
+    pub fn at_evses(mut self, evse_ids: impl IntoIterator<Item = u32>) -> Self {
+        self.evse_ids = evse_ids.into_iter().collect();
+        self
+    }
+
+    /// Whether the token may charge at `evse_id` (C01.FR.21), its status aside.
+    #[must_use]
+    pub fn allows_evse(&self, evse_id: u32) -> bool {
+        self.evse_ids.is_empty() || self.evse_ids.contains(&evse_id)
     }
 
     /// The status as of `now`, downgrading to `Expired` once the expiry has passed.
@@ -239,7 +282,11 @@ impl LocalAuthorizationList {
     /// Applies a `SendLocalList`.
     ///
     /// `entries` maps an `idToken` to its info; `None` deletes the token, which is only
-    /// meaningful in a differential update.
+    /// meaningful in a differential update. An update that names a token twice is refused: the
+    /// list holds each once (D01.FR.06), and which of the two was meant is a guess.
+    ///
+    /// The version becomes the request's, also when a full update without entries empties the
+    /// list (D01.FR.04).
     pub fn update(
         &mut self,
         update: UpdateType,
@@ -248,6 +295,10 @@ impl LocalAuthorizationList {
     ) -> UpdateStatus {
         if update == UpdateType::Differential && version <= self.version {
             return UpdateStatus::VersionMismatch;
+        }
+        let distinct: BTreeSet<&IdToken> = entries.iter().map(|(token, _)| token).collect();
+        if distinct.len() != entries.len() {
+            return UpdateStatus::Failed;
         }
         let projected = match update {
             UpdateType::Full => entries.iter().filter(|(_, info)| info.is_some()).count(),
@@ -284,8 +335,7 @@ impl LocalAuthorizationList {
         UpdateStatus::Accepted
     }
 
-    /// Empties the list and resets its version, as a `SendLocalList(Full)` with no entries
-    /// does.
+    /// Forgets the list: no entries, version 0.
     pub fn clear(&mut self) {
         self.entries.clear();
         self.version = 0;
@@ -465,10 +515,12 @@ pub enum Decision {
     },
     /// Send an `Authorize` (2.x) or `Authorize.req` (1.6) and wait for the answer.
     AskCsms,
-    /// The station is offline and neither the list nor the cache knows this token.
+    /// The station is offline and has no local answer it may use.
     ///
-    /// C15 / C13.FR.04: `AuthCtrlr.OfflineTxForUnknownIdEnabled` decides what happens, and
-    /// the answer is carried here so the caller does not have to look it up again.
+    /// For a token neither the list nor the cache knows, `AuthCtrlr.OfflineTxForUnknownIdEnabled`
+    /// decides what happens (C15, C13.FR.04), and the answer is carried here so the caller does
+    /// not have to look it up again. A token that is known, with `LocalAuthorizeOffline` off, is
+    /// not an unknown one and does not start.
     OfflineUnknown {
         /// Whether to start the transaction anyway and reconcile when the CSMS returns.
         start_anyway: bool,
@@ -602,8 +654,17 @@ impl Authorizer {
 
     /// Decides what to do with a token.
     ///
-    /// `online` says whether the CSMS is reachable right now.
-    pub fn decide(&mut self, id_token: &IdToken, online: bool, now: DateTime) -> Decision {
+    /// `evse_id` is where the driver wants to charge: a token limited to other EVSEs is not
+    /// accepted there (C01.FR.21). `None` when that is not known yet — check
+    /// [`IdTokenInfo::allows_evse`] on the answer once it is. `online` says whether the CSMS is
+    /// reachable right now.
+    pub fn decide(
+        &mut self,
+        id_token: &IdToken,
+        evse_id: Option<u32>,
+        online: bool,
+        now: DateTime,
+    ) -> Decision {
         // Whether a local answer may be acted on at all, per the two variables whose entire
         // purpose is to answer that question.
         let may_use_local = if online {
@@ -624,6 +685,7 @@ impl Authorizer {
                     .map(|info| (LocalSource::Cache, info))
             });
 
+        let known = local.is_some();
         if let Some((source, info)) = local {
             // Edition 4 (C13/C14): the list's `cacheExpiryDateTime` counts only where the
             // station supports it; the cache's always does.
@@ -633,6 +695,12 @@ impl Authorizer {
                 } else {
                     info.status_at(now)
                 };
+            let elsewhere = evse_id.is_some_and(|evse| !info.allows_evse(evse));
+            let status = if status == AuthorizationStatus::Accepted && elsewhere {
+                AuthorizationStatus::NotAllowedTypeEVSE
+            } else {
+                status
+            };
             if status == AuthorizationStatus::Accepted {
                 if may_use_local {
                     return Decision::Local {
@@ -647,18 +715,15 @@ impl Authorizer {
                     info: IdTokenInfo { status, ..info },
                 };
             }
-            // Online and not `Accepted`: C10 sends an AuthorizeRequest rather than refusing
-            // on the strength of a local entry the CSMS may since have changed.
-            if online {
-                return Decision::AskCsms;
-            }
         }
 
+        // Online and not `Accepted`: C10 sends an AuthorizeRequest rather than refusing on the
+        // strength of a local entry the CSMS may since have changed.
         if online {
             Decision::AskCsms
         } else {
             Decision::OfflineUnknown {
-                start_anyway: self.policy.offline_tx_for_unknown_id,
+                start_anyway: !known && self.policy.offline_tx_for_unknown_id,
             }
         }
     }
@@ -778,7 +843,7 @@ mod tests {
             now(),
         );
 
-        let decision = authorizer.decide(&IdToken::tag("LISTED"), false, now());
+        let decision = authorizer.decide(&IdToken::tag("LISTED"), None, false, now());
         assert!(
             matches!(
                 &decision,
@@ -790,7 +855,7 @@ mod tests {
             "{decision:?}"
         );
 
-        let decision = authorizer.decide(&IdToken::tag("OLD"), false, now());
+        let decision = authorizer.decide(&IdToken::tag("OLD"), None, false, now());
         assert!(
             matches!(&decision, Decision::Local { info, .. }
                 if info.status == AuthorizationStatus::Expired),
@@ -806,11 +871,11 @@ mod tests {
     fn an_online_station_asks_the_csms_about_a_locally_refused_token_c10() {
         let mut authorizer = seeded();
         assert_eq!(
-            authorizer.decide(&IdToken::tag("BLOCKED"), true, now()),
+            authorizer.decide(&IdToken::tag("BLOCKED"), None, true, now()),
             Decision::AskCsms
         );
         assert_eq!(
-            authorizer.decide(&IdToken::tag("NEVER-SEEN"), true, now()),
+            authorizer.decide(&IdToken::tag("NEVER-SEEN"), None, true, now()),
             Decision::AskCsms
         );
     }
@@ -820,7 +885,7 @@ mod tests {
     #[test]
     fn an_offline_station_honours_a_local_refusal() {
         let mut authorizer = seeded();
-        let decision = authorizer.decide(&IdToken::tag("BLOCKED"), false, now());
+        let decision = authorizer.decide(&IdToken::tag("BLOCKED"), None, false, now());
         assert!(
             matches!(&decision, Decision::Local { info, .. }
                 if info.status == AuthorizationStatus::Blocked),
@@ -833,10 +898,14 @@ mod tests {
     /// means a station that authorizes when its operator configured it not to.
     #[test]
     fn local_authorize_offline_gates_the_local_answer() {
-        let mut authorizer =
-            seeded().with_policy(AuthorizationPolicy::default().local_authorize_offline(false));
+        // "LISTED" is known, so enabling unknown ones does not let it in either.
+        let mut authorizer = seeded().with_policy(
+            AuthorizationPolicy::default()
+                .local_authorize_offline(false)
+                .offline_tx_for_unknown_id(true),
+        );
         assert_eq!(
-            authorizer.decide(&IdToken::tag("LISTED"), false, now()),
+            authorizer.decide(&IdToken::tag("LISTED"), None, false, now()),
             Decision::OfflineUnknown {
                 start_anyway: false
             }
@@ -849,7 +918,7 @@ mod tests {
     fn local_pre_authorize_lets_the_cache_answer_while_online_c06() {
         let mut authorizer =
             seeded().with_policy(AuthorizationPolicy::default().local_pre_authorize(true));
-        let decision = authorizer.decide(&IdToken::tag("CACHED"), true, now());
+        let decision = authorizer.decide(&IdToken::tag("CACHED"), None, true, now());
         assert!(
             matches!(
                 &decision,
@@ -864,7 +933,7 @@ mod tests {
         // Without it, the CSMS is asked even though the cache knows the token.
         let mut strict = seeded();
         assert_eq!(
-            strict.decide(&IdToken::tag("CACHED"), true, now()),
+            strict.decide(&IdToken::tag("CACHED"), None, true, now()),
             Decision::AskCsms
         );
     }
@@ -875,7 +944,7 @@ mod tests {
     fn offline_tx_for_unknown_id_is_reported_with_the_decision_c15() {
         let mut authorizer = seeded();
         assert_eq!(
-            authorizer.decide(&IdToken::tag("NEVER-SEEN"), false, now()),
+            authorizer.decide(&IdToken::tag("NEVER-SEEN"), None, false, now()),
             Decision::OfflineUnknown {
                 start_anyway: false
             }
@@ -884,7 +953,7 @@ mod tests {
         let mut permissive =
             seeded().with_policy(AuthorizationPolicy::default().offline_tx_for_unknown_id(true));
         assert_eq!(
-            permissive.decide(&IdToken::tag("NEVER-SEEN"), false, now()),
+            permissive.decide(&IdToken::tag("NEVER-SEEN"), None, false, now()),
             Decision::OfflineUnknown { start_anyway: true }
         );
     }
@@ -897,12 +966,12 @@ mod tests {
         let mut supports = seeded();
         // Offline: expired, and not an unknown id, so refused (C13.FR.05/06).
         assert!(matches!(
-            supports.decide(&IdToken::tag("OLD"), false, now()),
+            supports.decide(&IdToken::tag("OLD"), None, false, now()),
             Decision::Local { info, .. } if info.status == AuthorizationStatus::Expired
         ));
         // Online: disregarded, so the CSMS is asked (C14.FR.05).
         assert_eq!(
-            supports.decide(&IdToken::tag("OLD"), true, now()),
+            supports.decide(&IdToken::tag("OLD"), None, true, now()),
             Decision::AskCsms
         );
 
@@ -910,7 +979,7 @@ mod tests {
         let mut ignores =
             seeded().with_policy(AuthorizationPolicy::default().local_list_supports_expiry(false));
         assert!(matches!(
-            ignores.decide(&IdToken::tag("OLD"), false, now()),
+            ignores.decide(&IdToken::tag("OLD"), None, false, now()),
             Decision::Local { info, .. } if info.status == AuthorizationStatus::Accepted
         ));
     }
@@ -921,7 +990,7 @@ mod tests {
         let mut authorizer =
             seeded().with_policy(AuthorizationPolicy::default().local_auth_list_enabled(false));
         assert_eq!(
-            authorizer.decide(&IdToken::tag("LISTED"), false, now()),
+            authorizer.decide(&IdToken::tag("LISTED"), None, false, now()),
             Decision::OfflineUnknown {
                 start_anyway: false
             }
@@ -1024,5 +1093,74 @@ mod tests {
         assert!(cache.get(&IdToken::tag("A"), now()).is_none());
         cache.remember(IdToken::tag("B"), IdTokenInfo::accepted(), now());
         assert!(cache.is_empty(), "{cache:?}");
+    }
+
+    /// C01.FR.21: "only allow charging on the EVSEs mentioned".
+    #[test]
+    fn a_token_limited_to_some_evses_is_not_accepted_at_another() {
+        let mut authorizer =
+            Authorizer::new().with_policy(AuthorizationPolicy::default().local_pre_authorize(true));
+        let token = IdToken::new("04A2B9", "ISO14443");
+        authorizer.remember(token.clone(), IdTokenInfo::accepted().at_evses([2]), now());
+        let mut status = |evse, online| match authorizer.decide(&token, evse, online, now()) {
+            Decision::Local { info, .. } => Some(info.status),
+            _ => None,
+        };
+        assert_eq!(status(Some(2), false), Some(AuthorizationStatus::Accepted));
+        assert_eq!(status(None, false), Some(AuthorizationStatus::Accepted));
+        assert_eq!(
+            status(Some(1), false),
+            Some(AuthorizationStatus::NotAllowedTypeEVSE)
+        );
+        assert_eq!(status(Some(1), true), None, "the CSMS is asked");
+    }
+
+    #[test]
+    fn a_token_is_the_same_in_any_case() {
+        let mut list = LocalAuthorizationList::new();
+        let _ = list.update(
+            UpdateType::Full,
+            1,
+            alloc::vec![(
+                IdToken::new("04a2b9", "iso14443"),
+                Some(IdTokenInfo::accepted())
+            )],
+        );
+        assert!(list.get(&IdToken::new("04A2B9", "ISO14443")).is_some());
+        assert!(list.get(&IdToken::new("04A2B9", "Local")).is_none());
+        assert!(IdToken::new("x", "central").is_central());
+    }
+
+    /// D01.FR.06. A differential update that deletes one token twice is refused, not counted
+    /// below zero.
+    #[test]
+    fn an_update_naming_a_token_twice_is_refused() {
+        let mut list = LocalAuthorizationList::bounded(5);
+        let accepted = || Some(IdTokenInfo::accepted());
+        let _ = list.update(
+            UpdateType::Full,
+            1,
+            alloc::vec![(IdToken::tag("A"), accepted())],
+        );
+        for (update, entries) in [
+            (
+                UpdateType::Differential,
+                alloc::vec![(IdToken::tag("A"), None), (IdToken::tag("a"), None)],
+            ),
+            (
+                UpdateType::Full,
+                alloc::vec![
+                    (IdToken::tag("B"), accepted()),
+                    (
+                        IdToken::tag("B"),
+                        Some(IdTokenInfo::new(AuthorizationStatus::Blocked))
+                    )
+                ],
+            ),
+        ] {
+            assert_eq!(list.update(update, 2, entries), UpdateStatus::Failed);
+        }
+        assert_eq!(list.version(), 1);
+        assert!(list.get(&IdToken::tag("A")).is_some());
     }
 }

@@ -4,7 +4,110 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.14.0] — 2026-12-28
+
+P-384 end to end, certificate renewal over OCPP, and corrections from an audit against the
+specifications.
+
+### Security
+
+- `ClientTlsBuilder::p384_only` and `ServerTlsBuilder::p384_only`: P-384 for the key exchange,
+  the handshake signature and every certificate, as OCA-SecAdv-2026-001 recommends. CI runs
+  security profiles 2 and 3 this way, over TLS 1.2 and 1.3.
+- A station that has connected with a higher security profile drops its configuration slots with
+  a lower one (A05.FR.06), so blocking TLS no longer brings it back to plaintext Basic
+  authentication. `Event::NetworkProfilesRemoved` names them;
+  `NetworkProfiles::allow_security_downgrade` is `AllowSecurityProfileDowngrade`.
+- An upgrade request with control characters in it is refused. The Local Controller used to pass
+  them on to the CSMS as header lines of its own.
+- `SEND`s are limited to 256 at once per session, and a peer that stops reading is dropped after
+  30 s without progress.
+- `AuthorizationKey` is `Access::WriteOnly`: `ConfigurationKeys::report` never returns its value.
+  Key, component and variable names compare without ASCII case, so another spelling no longer
+  gets past the password check.
+- `ProfileStore::composite` is bounded: at most 1024 periods, with `truncated` where the answer
+  was cut.
+
+### Added
+
+- `ClientTls::renew`, `ServerTls::renew` and `ClientTls::verify_station_certificate`: renewing a
+  station certificate through OCPP (A02/A03), with fallback to the old one.
+  `Event::{CertificateRenewed, RenewalDiscarded}`.
+- `ClientTlsBuilder::{root_pem, client_certificate_pem}` and `ServerTls::builder`.
+- `StationBuilder::connect_timeout` (30 s), and `max_connections` (1000) and `connect_timeout`
+  (20 s) on the Local Controller.
+- `Handle::wait_connected`: the negotiated version, before the `BootNotification`.
+- `SessionId` on `SessionEvent::{Opened, Closed, Superseded}`.
+- `Handler` for `Arc<H>`.
+- The OCA errata of 2026-11: `R04.FR.57` for voltage trip curves, and stacked `TxProfile`s have to
+  offer the same schedules (K15.FR.25).
+- `SetRefusal`, `ClearCriteria` and `ActiveTransaction` for `ProfileStore`.
+- `WarningKind::UnattributableReading`, `V2xError::FieldDropped`, `IdTokenInfo::evse_ids`, and the
+  missing `AuthorizationStatus` values.
+
+### Changed
+
+All of these are breaking.
+
+- `events()` returns `Events<T>`: `recv` gives `Option<T>`, and a subscriber that falls behind
+  keeps receiving. Write `while let Some(event)` for `while let Ok(event)`.
+- `ServerTls::with_client_auth` and `with_optional_client_auth` are now
+  `ServerTls::builder().client_roots(…)` and `.allow_missing_client_certificate()`;
+  `ClientTlsBuilder::root_der` is `root_pem`.
+- `LocalControllerBuilder::upstream` takes a scheme, host and port. The path is the station's own
+  (Part 4 §6.2).
+- `CsmsHandle::{session, sessions, len, is_empty}` are no longer `async`, and
+  `CsmsHandle::shutdown` makes `Csms::serve` return.
+- Offline, a call that may not be queued fails with `CallFailure::Disconnected` at once.
+  `BootNotification` waits for the connection.
+- Dropping a call's future withdraws the call, unless it is a transaction message.
+- A call queued for one OCPP version is not sent over another: `QueuedCall::version`,
+  `ProtocolViolation::HeldForOtherVersion`, `CallFailure::VersionChanged`. A `MessageStore` has to
+  store the version.
+- `OfflinePolicy::max_queued` counts transaction messages and all others separately.
+- `Engine::cancel` and `set_heartbeat_interval` take the current `Instant`;
+  `has_unanswered_requests` is gone, use `awaiting_response`. `Handler::on_event` is gone, use
+  `events`. `CallFailure::UnreadableAnswer`, and `TransportError::{Handshake, Timeout}`, are new.
+- `DecodeOptions::max_repairs` is gone; the bound is fixed.
+- `DateTime` has millisecond resolution and accepts only the RFC 3339 form.
+- `Decimal` no longer implements `Div`; use `checked_div`.
+- `ProfileStore::new` takes a `Version`, and `set` and `clear` apply that version's rules.
+  `composite` takes an `ActiveTransaction`.
+- Strict 1.6 decoding enforces `multipleOf`: a charging rate has one decimal.
+- `Authorizer::decide` takes the EVSE.
+- `TransactionMachine::stop` replaces `abort` and `stop_locally`.
+- `TransactionStarted` and `TransactionEnded` have `offline`, `TransactionUpdated` has
+  `id_token`, and `LedgerSnapshot` has no `next_seq`.
+- `NetworkConfigurationPriority` is a `SequenceList`.
+
+### Fixed
+
+- **Engine**: the boot state follows only answers to `BootNotification`. A `CALLERROR` on a
+  transaction message is retried, and a lost connection costs no attempt (E13). A `Rejected`
+  station sends nothing else and refuses what the CSMS asks (B03.FR.08). Every trigger for a
+  certificate allows `SignCertificate`. An unreadable answer ends its call.
+- **Station**: transaction messages are stored while the station is dialling or backing off.
+  `shutdown` works offline. A server that accepts and stays silent no longer holds the station for
+  ever. `WebSocketPingInterval` 0 turns pings off. IPv6 literals connect.
+- **CSMS**: concurrent connections of one station leave one session, and one that closes at once
+  leaves none. A station can reconnect at capacity. A transient `accept` error no longer stops
+  the server.
+- **Local Controller**: the station's own path is used upstream, and it gets the CSMS's refusal
+  instead of a dropped connection.
+- **WebSocket**: the end of a connection no longer discards the close frame, or an answer before
+  it. A DEFLATE stream that ends inside a session is handled. `server_max_window_bits=15` is
+  accepted.
+- **Decoding**: repairs reach array elements, keep every digit elsewhere, and work on decimals.
+- **`FileStore`, `FileLedgerStore`**: a failed append is taken back, a damaged line is an error,
+  and a second process that opens the journal ends the first one's writes (on Windows it is refused).
+- **Ledger and metering**: transaction energy comes from outlet registers only, phases are summed
+  only when all are readable, and `Updated` readings stand in for missing start and stop values.
+- **Smart charging**: 2.x replaces by id and refuses duplicates, and W to A never rounds above the
+  limit. `PriorityCharging` applies only once activated.
+- **Authorization**: a token is checked against the EVSE it is valid for, and a duplicate in a
+  list update fails the update.
+- **Telemetry**: reads the `Celcius` of the 1.6 schemas.
+- **`ocpp csms`** answers `BootNotification` and `Heartbeat`, and **`ocpp station`** boots on 1.6.
 
 ## [0.13.0] — 2026-12-18
 
@@ -657,7 +760,9 @@ property tests over the engine, the ledger and the composite-schedule calculatio
 interop against an independent implementation; end-to-end tests over real sockets; four
 `cargo fuzz` targets; and `thumbv7em-none-eabihf` (`no_std`) and `wasm32` builds in CI.
 
-[Unreleased]: https://github.com/hupe1980/ocpp-kit/compare/v0.11.0...HEAD
+[0.14.0]: https://github.com/hupe1980/ocpp-kit/releases/tag/v0.14.0
+[0.13.0]: https://github.com/hupe1980/ocpp-kit/releases/tag/v0.13.0
+[0.12.0]: https://github.com/hupe1980/ocpp-kit/releases/tag/v0.12.0
 [0.11.0]: https://github.com/hupe1980/ocpp-kit/releases/tag/v0.11.0
 [0.10.0]: https://github.com/hupe1980/ocpp-kit/releases/tag/v0.10.0
 [0.9.1]: https://github.com/hupe1980/ocpp-kit/releases/tag/v0.9.1

@@ -34,17 +34,17 @@ use tokio::net::{TcpListener, TcpStream};
 
 use crate::rpc::{CallError, ErrorCode, Frame};
 use crate::types::Identity;
-use crate::version::{Subprotocol, Version};
+use crate::version::{NegotiationError, Subprotocol, Version};
 
 use super::TransportError;
 use super::connection::Keepalive;
-use super::stream::MaybeTls;
+use super::stream::{MaybeTls, Ticker, accept, bare_host, until};
 use super::ws::WsError;
 use super::ws::handshake::{
     ClientRequest, UpgradeRequest, client_handshake, read_request, write_accept, write_refusal,
 };
 use super::ws::{
-    CloseCode, CloseFrame, Config as WsConfig, Message, Role as WsRole, WebSocket, WsCodec,
+    CloseCode, CloseFrame, Config as WsConfig, Message, Role as WsRole, WebSocket, WsCodec, finish,
 };
 
 /// Which way a frame is travelling.
@@ -142,6 +142,7 @@ pub struct LocalControllerBuilder {
     connect_timeout: Duration,
     handshake_timeout: Duration,
     max_pending_handshakes: usize,
+    max_connections: usize,
     keepalive: Keepalive,
 }
 
@@ -165,6 +166,7 @@ impl Default for LocalControllerBuilder {
             connect_timeout: Duration::from_secs(20),
             handshake_timeout: Duration::from_secs(15),
             max_pending_handshakes: 512,
+            max_connections: 1000,
             keepalive: Keepalive::default(),
         }
     }
@@ -178,7 +180,10 @@ impl LocalControllerBuilder {
         self
     }
 
-    /// The CSMS endpoint, without the identity — the same form a station would use.
+    /// Where the CSMS is: scheme, host and port, as in `wss://csms.example.com`.
+    ///
+    /// No path. §6.2 has the upstream connection use "the same URI Path" as the station's, so
+    /// the path configured in the station, identity included, is the one the CSMS sees.
     #[must_use]
     pub fn upstream(mut self, url: impl Into<String>) -> Self {
         self.upstream = Some(url.into());
@@ -241,8 +246,24 @@ impl LocalControllerBuilder {
         self
     }
 
-    /// How many station connections may be in the TLS or HTTP handshake at once. 512 by
+    /// How many stations may be attached at once; a further one is answered `503`. 1000 by
     /// default.
+    #[must_use]
+    pub fn max_connections(mut self, max: usize) -> Self {
+        self.max_connections = max.max(1);
+        self
+    }
+
+    /// How long opening the CSMS connection for a station may take. 20 s by default; the
+    /// station is then answered `504`.
+    #[must_use]
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    /// How many station connections may be on their way in at once — in the TLS or HTTP
+    /// handshake, or waiting for their CSMS connection. 512 by default.
     ///
     /// Further connections wait in the kernel's accept queue, so a peer that opens sockets
     /// and says nothing cannot exhaust the Local Controller's tasks.
@@ -278,6 +299,13 @@ impl LocalControllerBuilder {
         let upstream = self
             .upstream
             .ok_or_else(|| TransportError::Configuration("upstream URL is required".into()))?;
+        let upstream = Upstream::parse(&upstream)?;
+        #[cfg(feature = "rustls")]
+        if upstream.secure && self.client_tls.is_none() {
+            return Err(TransportError::Configuration(
+                "a wss upstream needs client_tls".into(),
+            ));
+        }
         Ok(LocalController {
             bind,
             upstream,
@@ -293,16 +321,62 @@ impl LocalControllerBuilder {
             compression: self.compression,
             connect_timeout: self.connect_timeout,
             handshakes: Arc::new(tokio::sync::Semaphore::new(self.max_pending_handshakes)),
+            stations: Arc::new(tokio::sync::Semaphore::new(self.max_connections)),
             handshake_timeout: self.handshake_timeout,
             keepalive: self.keepalive,
         })
     }
 }
 
+/// Where the CSMS is, taken apart once.
+struct Upstream {
+    secure: bool,
+    /// What to resolve and to name in SNI.
+    host: String,
+    port: u16,
+    /// The `Host` header value.
+    authority: String,
+}
+
+impl Upstream {
+    fn parse(url: &str) -> Result<Self, TransportError> {
+        let unusable = || TransportError::Url(url.to_owned());
+        let uri: Uri = url.parse().map_err(|_| unusable())?;
+        let secure = match uri.scheme_str() {
+            Some("ws" | "http") => false,
+            Some("wss" | "https") => true,
+            _ => return Err(unusable()),
+        };
+        let authority = uri.authority().ok_or_else(unusable)?.as_str();
+        if authority.contains('@') || !matches!(uri.path(), "" | "/") || uri.query().is_some() {
+            return Err(TransportError::Configuration(
+                "the upstream URL is a scheme, a host and a port; the path is the station's own \
+                 (Part 4 §6.2)"
+                    .into(),
+            ));
+        }
+        Ok(Self {
+            secure,
+            host: bare_host(uri.host().ok_or_else(unusable)?).to_owned(),
+            port: uri.port_u16().unwrap_or(if secure { 443 } else { 80 }),
+            authority: authority.to_owned(),
+        })
+    }
+}
+
+/// What became of one leg after a message.
+enum Leg {
+    Open,
+    /// The peer sent a close frame; both legs have been told.
+    Closed,
+    /// It failed, or ended without a word.
+    Lost,
+}
+
 /// An OCPP Local Controller.
 pub struct LocalController {
     bind: SocketAddr,
-    upstream: String,
+    upstream: Upstream,
     #[cfg(feature = "rustls")]
     server_tls: Option<super::tls::ServerTls>,
     #[cfg(feature = "rustls")]
@@ -316,6 +390,7 @@ pub struct LocalController {
     connect_timeout: Duration,
     handshake_timeout: Duration,
     handshakes: Arc<tokio::sync::Semaphore>,
+    stations: Arc<tokio::sync::Semaphore>,
     keepalive: Keepalive,
 }
 
@@ -336,7 +411,7 @@ impl LocalController {
     pub async fn serve_on(self, listener: TcpListener) -> Result<(), TransportError> {
         let controller = Arc::new(self);
         loop {
-            let (stream, remote) = listener.accept().await?;
+            let (stream, remote) = accept(&listener).await?;
             // Admission control before the task, as the CSMS does: a flood of silent sockets
             // waits in the kernel's accept queue, not in tasks of ours.
             let Ok(permit) = controller.handshakes.clone().acquire_owned().await else {
@@ -349,16 +424,17 @@ impl LocalController {
                     controller.receive(stream, remote),
                 )
                 .await;
-                drop(permit);
                 let outcome = match received {
                     Ok(Ok(Some((south, request, identity)))) => {
-                        controller.attach(south, request, identity, remote).await
+                        controller
+                            .attach(south, request, identity, remote, permit)
+                            .await
                     }
                     Ok(Ok(None) | Err(TransportError::Closed)) => Ok(()),
                     Ok(Err(error)) => Err(error),
-                    Err(_) => Err(TransportError::Configuration(
-                        "the station's handshake timed out".into(),
-                    )),
+                    Err(_) => Err(TransportError::Timeout {
+                        waiting_for: "the station's handshake",
+                    }),
                 };
                 if let Err(error) = outcome {
                     #[cfg(feature = "tracing")]
@@ -407,7 +483,12 @@ impl LocalController {
         request: UpgradeRequest,
         identity: Identity,
         remote: SocketAddr,
+        handshake: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<(), TransportError> {
+        let Ok(_attached) = self.stations.clone().try_acquire_owned() else {
+            let _ = write_refusal(&mut south, 503, "Service Unavailable").await;
+            return Err(TransportError::Rejected { status: 503 });
+        };
         let offered = Subprotocol::new(request.subprotocols());
         let northbound_offer = match &self.versions {
             Some(limit) => Subprotocol::new(
@@ -425,17 +506,18 @@ impl LocalController {
         // cannot tell the Local Controller is there.
         let north = tokio::time::timeout(
             self.connect_timeout,
-            self.connect_upstream(&identity, &northbound_offer, authorization.as_deref()),
+            self.connect_upstream(&request.path, &northbound_offer, authorization.as_deref()),
         )
         .await
-        .map_err(|_| TransportError::Configuration("upstream connect timed out".into()))?;
+        .unwrap_or(Err(TransportError::Timeout {
+            waiting_for: "the CSMS to accept the connection",
+        }));
+        drop(handshake);
 
         let (north, version) = match north {
             Ok(pair) => pair,
             Err(error) => {
-                // The station must learn immediately that there is no path to the CSMS, so
-                // that it starts queueing rather than waiting on a dead connection.
-                let _ = write_refusal(&mut south, 502, "Bad Gateway").await;
+                self.refuse(south, &request, &error).await;
                 return Err(error);
             }
         };
@@ -472,6 +554,34 @@ impl LocalController {
         self.pump(identity, version, south, north).await
     }
 
+    /// Tells the station what the CSMS said, as the CSMS would have (§6.1: "no difference" to
+    /// a direct connection) — or that there is no way to the CSMS, so that it starts queueing.
+    async fn refuse(&self, mut south: MaybeTls, request: &UpgradeRequest, error: &TransportError) {
+        let (status, phrase) = match error {
+            TransportError::Rejected { status: 401 } => (401, "Unauthorized"),
+            TransportError::Rejected { status: 403 } => (403, "Forbidden"),
+            TransportError::Rejected { status: 404 } => (404, "Not Found"),
+            TransportError::Rejected { status: 503 } => (503, "Service Unavailable"),
+            // Part 4 §3.2: the CSMS completed the handshake without choosing a version, then
+            // closed.
+            TransportError::Negotiation(NegotiationError::NoSubprotocol) => {
+                let key = request.websocket_key();
+                if write_accept(&mut south, key, None, None).await.is_ok() {
+                    let codec = WsCodec::new(WsRole::Server, self.ws_config);
+                    let south = super::ws::attach(south, codec, &request.head.rest);
+                    let frame =
+                        CloseFrame::new(CloseCode::PROTOCOL_ERROR, "no common OCPP subprotocol");
+                    finish(south, Some(frame)).await;
+                }
+                return;
+            }
+            TransportError::Timeout { .. } => (504, "Gateway Timeout"),
+            _ => (502, "Bad Gateway"),
+        };
+        let _ = write_refusal(&mut south, status, phrase).await;
+        let _ = tokio::io::AsyncWriteExt::shutdown(&mut south).await;
+    }
+
     async fn wrap_server(&self, stream: TcpStream) -> Result<MaybeTls, TransportError> {
         #[cfg(feature = "rustls")]
         if let Some(tls) = &self.server_tls {
@@ -482,32 +592,60 @@ impl LocalController {
         Ok(MaybeTls::Plain(stream))
     }
 
+    /// Opens the upstream leg, trying a renewed client certificate before the one it replaces
+    /// (A02.FR.28).
+    #[cfg(feature = "rustls")]
     async fn connect_upstream(
         &self,
-        identity: &Identity,
+        path: &str,
         offer: &Subprotocol,
         authorization: Option<&str>,
     ) -> Result<(WebSocket<MaybeTls>, Version), TransportError> {
-        let uri: Uri = self
-            .upstream
-            .parse()
-            .map_err(|_| TransportError::Url(self.upstream.clone()))?;
-        let secure = matches!(uri.scheme_str(), Some("wss" | "https"));
-        let host = uri
-            .host()
-            .ok_or_else(|| TransportError::Url(self.upstream.clone()))?
-            .to_owned();
-        let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
+        let Some(tls) = &self.client_tls else {
+            return self.dial(path, offer, authorization, None).await;
+        };
+        let mut attempt = tls.attempt(false);
+        let mut outcome = self.dial(path, offer, authorization, Some(&attempt)).await;
+        if outcome.is_err() && attempt.is_renewal() {
+            attempt = tls.attempt(true);
+            outcome = self.dial(path, offer, authorization, Some(&attempt)).await;
+        }
+        if outcome.is_ok() {
+            let settled = tls.settle(&attempt);
+            #[cfg(feature = "tracing")]
+            if settled == Some(super::tls::Settled::Discarded) {
+                tracing::warn!("the CSMS refused the renewed client certificate; discarded");
+            }
+            let _ = settled;
+        }
+        outcome
+    }
 
-        let tcp = TcpStream::connect((host.as_str(), port)).await?;
+    #[cfg(not(feature = "rustls"))]
+    async fn connect_upstream(
+        &self,
+        path: &str,
+        offer: &Subprotocol,
+        authorization: Option<&str>,
+    ) -> Result<(WebSocket<MaybeTls>, Version), TransportError> {
+        self.dial(path, offer, authorization).await
+    }
+
+    async fn dial(
+        &self,
+        path: &str,
+        offer: &Subprotocol,
+        authorization: Option<&str>,
+        #[cfg(feature = "rustls")] tls: Option<&super::tls::Attempt>,
+    ) -> Result<(WebSocket<MaybeTls>, Version), TransportError> {
+        let upstream = &self.upstream;
+        let tcp = TcpStream::connect((upstream.host.as_str(), upstream.port)).await?;
         tcp.set_nodelay(true)?;
-        let mut stream = if secure {
+        let mut stream = if upstream.secure {
             #[cfg(feature = "rustls")]
             {
-                let tls = self.client_tls.as_ref().ok_or_else(|| {
-                    TransportError::Configuration("a wss upstream needs client_tls".into())
-                })?;
-                let name = super::tls::ClientTls::server_name(&host)
+                let tls = tls.expect("checked by the builder");
+                let name = super::tls::ClientTls::server_name(&upstream.host)
                     .map_err(|error| TransportError::Configuration(error.to_string()))?;
                 MaybeTls::ClientTls(Box::new(tls.connector().connect(name, tcp).await?))
             }
@@ -519,17 +657,6 @@ impl LocalController {
             MaybeTls::Plain(tcp)
         };
 
-        // §6.2 — the same identity and path the station used, so the CSMS cannot tell.
-        let path = format!(
-            "{}/{}",
-            uri.path().trim_end_matches('/'),
-            super::ws::handshake::percent_encode(identity.as_str())
-        );
-        let authority = if uri.port().is_some() {
-            format!("{host}:{port}")
-        } else {
-            host.clone()
-        };
         let authorization = match (&self.credentials, authorization) {
             (UpstreamCredentials::PassThrough, value) => value,
             (UpstreamCredentials::None, _) => None,
@@ -544,8 +671,8 @@ impl LocalController {
         let handshake = client_handshake(
             &mut stream,
             &ClientRequest {
-                host: &authority,
-                path: &path,
+                host: &upstream.authority,
+                path,
                 subprotocols: &offer.header_value(),
                 authorization,
                 extensions: extensions.as_deref(),
@@ -558,10 +685,14 @@ impl LocalController {
         let mut codec = WsCodec::new(WsRole::Client, self.ws_config);
         #[cfg(feature = "compression")]
         if extensions.is_some() {
-            if let Ok(Some(params)) =
-                super::ws::deflate::accept_response(handshake.extensions.as_deref())
-            {
-                codec = codec.with_deflate(params);
+            match super::ws::deflate::accept_response(handshake.extensions.as_deref()) {
+                Ok(Some(params)) => codec = codec.with_deflate(params),
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(TransportError::Handshake(format!(
+                        "permessage-deflate: {error}"
+                    )));
+                }
             }
         }
         Ok((super::ws::attach(stream, codec, &handshake.rest), version))
@@ -581,18 +712,14 @@ impl LocalController {
         // Part 4 §5.3 — the two legs are independent connections, so each needs its own
         // liveness check.
         let keepalive = self.keepalive;
-        let mut ping = keepalive.interval.map(|interval| {
-            let mut timer = tokio::time::interval(interval);
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            timer
-        });
+        let mut ping = Ticker::new(keepalive.interval, Duration::ZERO);
         let mut south_pong_due: Option<tokio::time::Instant> = None;
         let mut north_pong_due: Option<tokio::time::Instant> = None;
 
-        loop {
+        let closed = loop {
             tokio::select! {
                 message = south_rx.next() => {
-                    let carry_on = self
+                    let relayed = self
                         .relay_one(
                             &identity,
                             version,
@@ -603,13 +730,15 @@ impl LocalController {
                             &mut south_pong_due,
                         )
                         .await;
-                    if !carry_on {
-                        break;
+                    match relayed {
+                        Leg::Open => {}
+                        Leg::Closed => break true,
+                        Leg::Lost => break false,
                     }
                 }
 
                 message = north_rx.next() => {
-                    let carry_on = self
+                    let relayed = self
                         .relay_one(
                             &identity,
                             version,
@@ -620,61 +749,50 @@ impl LocalController {
                             &mut north_pong_due,
                         )
                         .await;
-                    if !carry_on {
-                        break;
+                    match relayed {
+                        Leg::Open => {}
+                        Leg::Closed => break true,
+                        Leg::Lost => break false,
                     }
                 }
 
-                _ = async { ping.as_mut().expect("checked").tick().await }, if ping.is_some() => {
+                () = ping.tick() => {
                     let deadline = tokio::time::Instant::now() + keepalive.timeout;
                     south_pong_due.get_or_insert(deadline);
                     north_pong_due.get_or_insert(deadline);
                     if south_tx.send(Message::Ping(Vec::new())).await.is_err()
                         || north_tx.send(Message::Ping(Vec::new())).await.is_err()
                     {
-                        break;
+                        break false;
                     }
                 }
 
-                () = async { tokio::time::sleep_until(south_pong_due.expect("checked")).await },
-                    if south_pong_due.is_some() =>
-                {
+                () = until(south_pong_due) => {
                     #[cfg(feature = "tracing")]
                     tracing::debug!(identity = %identity, "the station stopped answering pings");
-                    break;
+                    break false;
                 }
 
-                () = async { tokio::time::sleep_until(north_pong_due.expect("checked")).await },
-                    if north_pong_due.is_some() =>
-                {
+                () = until(north_pong_due) => {
                     #[cfg(feature = "tracing")]
                     tracing::debug!(identity = %identity, "the CSMS stopped answering pings");
-                    break;
+                    break false;
                 }
             }
-        }
+        };
 
-        // §6.3 — one leg closing closes the other, so the station starts queueing.
-        let _ = south_tx
-            .send(Message::Close(Some(CloseFrame::new(
-                CloseCode::GOING_AWAY,
-                "",
-            ))))
-            .await;
-        let _ = north_tx
-            .send(Message::Close(Some(CloseFrame::new(
-                CloseCode::GOING_AWAY,
-                "",
-            ))))
-            .await;
-        let _ = south_tx.close().await;
-        let _ = north_tx.close().await;
+        // §6.3 — one leg going closes the other, so the station starts queueing. After a close
+        // frame both already have theirs.
+        let away = (!closed).then(|| CloseFrame::new(CloseCode::GOING_AWAY, ""));
+        if let (Ok(south), Ok(north)) = (south_rx.reunite(south_tx), north_rx.reunite(north_tx)) {
+            tokio::join!(finish(south, away.clone()), finish(north, away));
+        }
         #[cfg(feature = "tracing")]
         tracing::info!(identity = %identity, "station detached");
         Ok(())
     }
 
-    /// Relays one message from `from` to `to`. Returns `false` when this leg has ended.
+    /// Relays one message from `from` to `to`. Says what became of this leg.
     ///
     /// One function with the sinks swapped, not two mirrored copies: §6.3 and §5.3 both apply
     /// to each leg, and mirrored copies are how one ends up missing a rule the other has.
@@ -688,12 +806,12 @@ impl LocalController {
         from: &mut From,
         to: &mut To,
         pong_due: &mut Option<tokio::time::Instant>,
-    ) -> bool
+    ) -> Leg
     where
         From: futures_util::Sink<Message, Error = WsError> + Unpin,
         To: futures_util::Sink<Message, Error = WsError> + Unpin,
     {
-        match message {
+        let written = match message {
             Some(Ok(Message::Text(text))) => match self.decide(identity, direction, &text, version)
             {
                 Relayed::Forward(text) => to.send(Message::Text(text)).await.is_ok(),
@@ -707,24 +825,28 @@ impl LocalController {
                 // §5.5.3 does not require the payload to be echoed, so any pong is proof of
                 // life.
                 *pong_due = None;
-                true
+                return Leg::Open;
             }
             Some(Ok(Message::Close(frame))) => {
+                // §5.5.1: the sender gets its close echoed, the other leg gets it as sent.
+                let echo = frame.as_ref().map(|frame| CloseFrame::new(frame.code, ""));
+                let _ = from.send(Message::Close(echo)).await;
                 let _ = to.send(Message::Close(frame)).await;
-                false
+                return Leg::Closed;
             }
             // Part 4 §4.1: OCPP-J is text-only; a binary frame is not fatal.
-            Some(Ok(Message::Binary(_))) => true,
+            Some(Ok(Message::Binary(_))) => return Leg::Open,
             // §6.3 — whatever ends one leg must still close the other, so this returns
             // rather than propagating and the close handling below runs.
             Some(Err(error)) => {
                 #[cfg(feature = "tracing")]
                 tracing::debug!(identity = %identity, %error, "relay leg failed");
                 let _ = error;
-                false
+                return Leg::Lost;
             }
-            None => false,
-        }
+            None => return Leg::Lost,
+        };
+        if written { Leg::Open } else { Leg::Lost }
     }
 
     fn decide(

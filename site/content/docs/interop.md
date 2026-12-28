@@ -4,10 +4,8 @@ description = "Strict by default, lenient where a fleet needs it: a bounded repa
 weight = 100
 +++
 
-The strict default is exactly what the specification requires. That is the right default, and
-it is the wrong thing to point at a fleet that has been in the field for eight years.
-
-`DecodeOptions` is the dial.
+Decoding is strict by default, as the specification requires. `DecodeOptions` relaxes it for
+stations in the field that do not conform.
 
 ```rust
 use ocpp_kit::decode::DecodeOptions;
@@ -62,9 +60,9 @@ assert_eq!(request.seq_no, 7);
 
 Leniency is a **bounded repair loop**, not a second parser. The strict parse runs first; only
 when it fails is the offending member — identified by its JSON pointer — rewritten and the
-parse retried, up to `max_repairs` times. A conforming payload therefore costs exactly one
-strict parse, and a payload that cannot be repaired fails with the same precise error it would
-have failed with in strict mode.
+parse retried, at most 32 times. Everything else in the payload keeps its bytes, so a meter reading
+loses no digit to a repair elsewhere. A conforming payload costs one strict parse, and one that
+cannot be repaired fails with the error strict mode gives.
 
 ## Leniency is reported
 
@@ -136,8 +134,10 @@ let csms = Csms::builder()
 Tolerance is not the same as trust. Everything that can grow is bounded:
 
 * `DecodeOptions::max_payload_size` (1 MiB by default) is checked before parsing.
-* `OfflinePolicy::max_queued` bounds the in-memory queue; a full queue fails the call with
-  `CallFailure::QueueFull` rather than growing.
+* `OfflinePolicy::max_queued` bounds each class of the in-memory queue; a full one fails the call
+  with `CallFailure::QueueFull` rather than growing.
 * `MemStore::bounded` bounds the durable queue.
 * `Csms::max_connections` bounds the session router.
-* The leniency repair loop is bounded by `max_repairs`.
+* A session runs at most 256 `SEND`s at once; more are dropped and reported as
+  `ProtocolViolation::TooManySends`, because nothing in the protocol paces them.
+* The leniency repair loop runs at most 32 times.

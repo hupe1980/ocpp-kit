@@ -34,7 +34,7 @@ pub enum Action {
     BootNotification,
     /// `CancelReservation` — Reservation.
     CancelReservation,
-    /// `CertificateSigned` — Security (Whitepaper ed. 2).
+    /// `CertificateSigned` — Security (Whitepaper ed. 4).
     CertificateSigned,
     /// `ChangeAvailability` — Core.
     ChangeAvailability,
@@ -46,11 +46,11 @@ pub enum Action {
     ClearChargingProfile,
     /// `DataTransfer` — Core.
     DataTransfer,
-    /// `DeleteCertificate` — Security (Whitepaper ed. 2).
+    /// `DeleteCertificate` — Security (Whitepaper ed. 4).
     DeleteCertificate,
     /// `DiagnosticsStatusNotification` — Firmware Management.
     DiagnosticsStatusNotification,
-    /// `ExtendedTriggerMessage` — Security (Whitepaper ed. 2).
+    /// `ExtendedTriggerMessage` — Security (Whitepaper ed. 4).
     ExtendedTriggerMessage,
     /// `FirmwareStatusNotification` — Firmware Management.
     FirmwareStatusNotification,
@@ -60,17 +60,17 @@ pub enum Action {
     GetConfiguration,
     /// `GetDiagnostics` — Firmware Management.
     GetDiagnostics,
-    /// `GetInstalledCertificateIds` — Security (Whitepaper ed. 2).
+    /// `GetInstalledCertificateIds` — Security (Whitepaper ed. 4).
     GetInstalledCertificateIds,
     /// `GetLocalListVersion` — Local Auth List Management.
     GetLocalListVersion,
-    /// `GetLog` — Security (Whitepaper ed. 2).
+    /// `GetLog` — Security (Whitepaper ed. 4).
     GetLog,
     /// `Heartbeat` — Core.
     Heartbeat,
-    /// `InstallCertificate` — Security (Whitepaper ed. 2).
+    /// `InstallCertificate` — Security (Whitepaper ed. 4).
     InstallCertificate,
-    /// `LogStatusNotification` — Security (Whitepaper ed. 2).
+    /// `LogStatusNotification` — Security (Whitepaper ed. 4).
     LogStatusNotification,
     /// `MeterValues` — Core.
     MeterValues,
@@ -82,17 +82,17 @@ pub enum Action {
     ReserveNow,
     /// `Reset` — Core.
     Reset,
-    /// `SecurityEventNotification` — Security (Whitepaper ed. 2).
+    /// `SecurityEventNotification` — Security (Whitepaper ed. 4).
     SecurityEventNotification,
     /// `SendLocalList` — Local Auth List Management.
     SendLocalList,
     /// `SetChargingProfile` — Smart Charging.
     SetChargingProfile,
-    /// `SignCertificate` — Security (Whitepaper ed. 2).
+    /// `SignCertificate` — Security (Whitepaper ed. 4).
     SignCertificate,
-    /// `SignedFirmwareStatusNotification` — Security (Whitepaper ed. 2).
+    /// `SignedFirmwareStatusNotification` — Security (Whitepaper ed. 4).
     SignedFirmwareStatusNotification,
-    /// `SignedUpdateFirmware` — Security (Whitepaper ed. 2).
+    /// `SignedUpdateFirmware` — Security (Whitepaper ed. 4).
     SignedUpdateFirmware,
     /// `StartTransaction` — Core.
     StartTransaction,

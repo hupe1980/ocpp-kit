@@ -9,4 +9,5 @@
 pub mod authorization;
 pub mod configuration;
 pub mod device_model;
+mod name;
 pub mod transactions;

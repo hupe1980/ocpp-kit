@@ -593,3 +593,60 @@ fn whole_wh_is_a_1_6_rule_and_2x_registers_stay_exact() {
     let reported = sent.iter().rev().find_map(register_in).unwrap();
     assert_eq!(reported.parse::<Decimal>().unwrap(), exact);
 }
+
+/// The status and, when there is one, the reason code of an answer.
+fn verdict(wallbox: &mut Wallbox, action: &str, payload: &str) -> (String, Option<String>) {
+    let answer = wallbox.handle(action, payload).unwrap().unwrap();
+    let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+    let text = |value: &serde_json::Value| value.as_str().map(str::to_owned);
+    (
+        text(&answer["status"]).unwrap(),
+        text(&answer["statusInfo"]["reasonCode"]),
+    )
+}
+
+/// A V2X profile is held apart from the ceilings and obeys the same rules.
+#[test]
+fn v2x_profiles_are_set_and_cleared_by_the_rules_for_every_profile() {
+    let dynamic = |evse: u32, id: u32, purpose: &str, tx: &str| {
+        format!(
+            r#"{{"evseId":{evse},"chargingProfile":{{"id":{id},"stackLevel":0,{tx}
+            "chargingProfilePurpose":"{purpose}","chargingProfileKind":"Dynamic",
+            "chargingSchedule":[{{"id":1,"chargingRateUnit":"W","duration":60,
+            "chargingSchedulePeriod":[{{"startPeriod":0,"operationMode":"CentralSetpoint",
+            "setpoint":2000}}]}}]}}}}"#
+        )
+    };
+    let rejected = |reason: &str| ("Rejected".to_owned(), Some(reason.to_owned()));
+    let mut wallbox = Wallbox::new(Version::V2_1, start());
+    let set = "SetChargingProfile";
+    let sim_1 = r#""transactionId":"SIM-1","#;
+
+    let early = dynamic(1, 1, "TxProfile", sim_1);
+    assert_eq!(verdict(&mut wallbox, set, &early), rejected("TxNotFound"));
+    wallbox.plug_in(Ev::builder().build()).unwrap();
+    let accepted = ("Accepted".to_owned(), None);
+    assert_eq!(verdict(&mut wallbox, set, &early), accepted);
+    for (profile, reason) in [
+        (dynamic(1, 2, "TxProfile", sim_1), "DuplicateProfile"),
+        (dynamic(1, 2, "TxProfile", ""), "InvalidProfile"),
+        (dynamic(7, 2, "TxDefaultProfile", ""), "UnknownEvse"),
+        (
+            dynamic(0, 2, "ChargingStationMaxProfile", ""),
+            "UnsupportedPurpose",
+        ),
+    ] {
+        assert_eq!(verdict(&mut wallbox, set, &profile), rejected(reason));
+    }
+
+    // The id alone decides, whatever else the request says (K10.FR.03).
+    let clear = r#"{"chargingProfileId":1,"chargingProfileCriteria":{"stackLevel":5}}"#;
+    assert_eq!(
+        verdict(&mut wallbox, "ClearChargingProfile", clear),
+        accepted
+    );
+    assert_eq!(
+        verdict(&mut wallbox, "ClearChargingProfile", clear).0,
+        "Unknown"
+    );
+}

@@ -32,9 +32,7 @@ Why the indirection is worth it:
 * **Time is an input, on every entry point.** `Engine::handle`, `call`, `respond` and the rest
   all take the driver's `Instant`, so a 30-second message timeout, a 60-second retry interval
   and a 90-second boot back-off all run in microseconds in the test suite — deterministically.
-  Everywhere rather than only on `Input::Timeout`, because a deadline armed against a stale
-  clock expires the moment it is armed.
-* **It runs anywhere.** The same engine drives the Tokio transport here and compiles for
+  * **It runs anywhere.** The same engine drives the Tokio transport here and compiles for
   `thumbv7em-none-eabihf` with `no_std` + `alloc`.
 * **The rules live in one place.** Charging station, CSMS and local controller share one
   implementation.
@@ -50,6 +48,10 @@ answers `ProtocolError` instead.
 outstanding (Part 4 §4.2.4), and nothing is ever sent back for one (FR.07). An action defined
 as a `SEND` that arrives as a `CALL` is a protocol error (N15.FR.01).
 
+**A queue bound per class.** `OfflinePolicy::max_queued` counts transaction messages and all
+others separately, so a burst of one cannot push out the other. `BootNotification` always has
+room.
+
 **Message timeout.** 30 seconds by default; 2.x sources it from
 `NetworkConnectionProfile.messageTimeout`, falling back to
 `OCPPCommCtrlr.MessageTimeout[Default]`. On expiry the slot is freed and the next queued call
@@ -58,7 +60,16 @@ goes out.
 **Transaction retries, and only transaction retries.** Both 1.6 (§3.7.1) and 2.x
 (`MessageAttempts[TransactionEvent]`) prescribe the same **linear** schedule — wait
 `interval × preceding transmissions` — not an exponential one. Once the attempts are exhausted
-the message is *skipped*, exactly as §3.7.1 permits. Nothing else is ever retried.
+the message is *skipped*, exactly as §3.7.1 permits. A `CALLERROR` counts as a failed attempt
+(E13); a lost connection does not, and the message goes out again at once on the next one.
+Nothing else is ever retried.
+
+**An unreadable answer ends the call.** It fails with `CallFailure::UnreadableAnswer` instead of
+holding the queue until the timeout.
+
+**A queue belongs to a version.** A 1.6 message is not sent over a 2.1 connection. It stays stored
+until a connection speaks its version again, and `ProtocolViolation::HeldForOtherVersion` counts
+what is held.
 
 **Chronological order.** 1.6 §3.7: "the delivery of new transaction-related messages SHALL wait
 until the queue has been emptied". A transaction message waiting out its retry interval blocks
@@ -88,23 +99,23 @@ let engine = Engine::with_store(EngineConfig::new(Role::ChargingStation, Version
 ```
 
 A crash mid-append leaves a partial final line, discarded on the next open: it described a
-message that was never reported as queued.
+message that was never reported as queued. A damaged line anywhere else is an error, not a guess.
+An append that fails, on a full disk for example, is taken back, and the store works again once
+there is room.
 
-One process, one file — checked, not assumed. A single writer's sequence numbers only move
-forward, so a duplicate on replay proves two processes have had the journal open, and `open`
-refuses it and says so rather than guessing whose queue is real. Not a lock file: a stale one
-would refuse to start a station that had just lost power, which is when its queue needs
-replaying.
+One process, one file. The process that opens the journal last owns it, and every write by an
+earlier one fails; on Windows the second open is refused. Not a lock file: a stale one would refuse
+to start a station that had just lost power, which is when its queue needs replaying.
 
 No defence against a corrupt filesystem. For a station whose state already lives in SQLite,
-implement the trait against that instead — it is four synchronous methods.
+implement the trait against that instead — it is five synchronous methods.
 
 **Choosing a store.**
 
 | Store | Use it when | Survives a power cut | Shared by processes |
 |---|---|---|---|
 | `MemStore` | You are a CSMS, or a test | No | — |
-| `FileStore` | One station process owns the queue | Yes | No — refused at `open` |
+| `FileStore` | One station process owns the queue | Yes | No — the last to open it owns it |
 | Your own `MessageStore` over a database | The station is several processes, or already has a database | As durable as the database | Yes, with real transactions |
 
 [`examples/sqlite_store.rs`](https://github.com/hupe1980/ocpp-kit/blob/main/examples/sqlite_store.rs)
@@ -129,21 +140,19 @@ the message); the CSMS deduplicates `TransactionEvent` by `transactionId` and `s
 **A `MessageId` is answered once.** Part 4 §4.2.3 names "an existing message with the same
 unique identifier is being handled already" as a `CALLERROR` condition, and it is right to: two
 answers under one id are indistinguishable to the sender. A reused id is refused with
-`RpcFrameworkError` rather than dispatched a second time. Serving a peer that breaks the
-one-outstanding rule is a kindness; `EngineConfig::max_peer_requests` is where that kindness
-stops, so no peer can make the receiver hold requests without limit.
+`RpcFrameworkError` rather than dispatched a second time. `EngineConfig::max_peer_requests` bounds
+how many requests one peer can have open.
 
 **The boot state machine, on both sides.** On the station: until the CSMS answers `Accepted`,
 nothing but `BootNotification` leaves unless the CSMS asked for it (B02.FR.02). `Pending` keeps
 the connection open (B02.FR.06) and schedules a retry after the interval the CSMS gave, or a
-local back-off when it gave `0` (B02.FR.04 / FR.07 / FR.08).
+local back-off when it gave `0` (B02.FR.04 / FR.07 / FR.08). `Rejected` is stricter: the station
+sends nothing but `BootNotification` and refuses what the CSMS asks, with `SecurityError` in 2.x
+(B03.FR.08) and without an answer in 1.6 (§4.2).
 
-On the CSMS, the rule is narrower than it first looks. B01.FR.10 and B02.FR.09 both begin
-*"the Charging Station **has received** a `BootNotificationResponse`"* with a status other than
-`Accepted` — so `SecurityError` is the answer to a station this CSMS has told to wait, not to
-one it has simply not heard from. That distinction matters, because Part 4 §5.4 tells a
-reconnecting station **not** to repeat its `BootNotification`: gating the un-answered state
-would refuse every message from every reconnect. Anything the CSMS itself asked for —
+On the CSMS, `SecurityError` is the answer to a station this CSMS has told to wait (B01.FR.10,
+B02.FR.09), not to one it has not heard from: a reconnecting station does **not** repeat its
+`BootNotification` (Part 4 §5.4). Anything the CSMS itself asked for —
 `TriggerMessage`, `GetBaseReport`, `CustomerInformation` — is let through in any state
 (B02.FR.01).
 
@@ -174,16 +183,15 @@ handle
 **Heartbeats are an idle timer, not a metronome.** `OCPPCommCtrlr.HeartbeatInterval` is defined
 as the *"interval of inactivity (no OCPP exchanges) with CSMS after which the Charging Station
 should send `HeartbeatRequest`"*, so every frame in either direction postpones the next one —
-a busy station sends none at all. Reading it as a fixed period anchored on the previous
-response has a failure mode worth naming: one `Heartbeat` that times out ends the sequence for
-good, and the station goes quiet exactly when the CSMS most needs to hear from it.
+a busy station sends none at all, and one `Heartbeat` that times out does not end the sequence.
 
 The interval comes from `BootNotificationResponse`, the payload is empty in every version, and
 the `currentTime` in each answer is surfaced as a `ClockSample` — which is what a station whose
 `ClockCtrlr.TimeSource` is `Heartbeat` needs.
 
 **Graceful drain.** `shutdown(now, deadline)` refuses new calls, finishes the outstanding one,
-flushes the queue and only then asks for the connection to close.
+flushes the queue, answers what the peer has asked, and only then asks for the connection to
+close.
 
 **A malformed frame is answered the way §4.2.3 says, or not at all.** A broken `CALL` gets a
 `CALLERROR`; a broken `CALLRESULT` gets a `CALLRESULTERROR` on 2.1 and nothing before it; a

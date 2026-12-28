@@ -10,7 +10,7 @@ use core::str::FromStr;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum Version {
-    /// OCPP 1.6J (edition 2 + errata, plus the Security Whitepaper edition 2 extensions).
+    /// OCPP 1.6J (edition 2 + errata, plus the Security Whitepaper edition 4 extensions).
     V1_6,
     /// OCPP 2.0.1.
     V2_0_1,
@@ -59,28 +59,6 @@ impl Version {
     #[must_use]
     pub const fn has_extended_message_types(self) -> bool {
         matches!(self, Version::V2_1)
-    }
-
-    /// Whether this version defines the `RpcFrameworkError` error code.
-    ///
-    /// 1.6J does not; framing failures are reported as `GenericError` there.
-    #[must_use]
-    pub const fn has_rpc_framework_error(self) -> bool {
-        !matches!(self, Version::V1_6)
-    }
-
-    /// Whether an unreadable `MessageId` must be answered with the literal id `"-1"`
-    /// (2.x Part 4 §4.1.1). 1.6J has no such rule.
-    #[must_use]
-    pub const fn uses_unreadable_message_id(self) -> bool {
-        !matches!(self, Version::V1_6)
-    }
-
-    /// Whether the one-outstanding-`CALL` rule is a `SHALL NOT` (2.x, Part 4 §4.1.1) rather
-    /// than 1.6J's `SHOULD NOT`.
-    #[must_use]
-    pub const fn strict_synchronicity(self) -> bool {
-        !matches!(self, Version::V1_6)
     }
 
     /// Whether RFC 7692 `permessage-deflate` is part of the specification.
