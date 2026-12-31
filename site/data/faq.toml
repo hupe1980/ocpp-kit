@@ -35,3 +35,11 @@ answer = "The testkit feature provides MockCsms and MockStation for loopback tes
 [[faq]]
 question = "Can I generate OCPP test messages or fuzz an OCPP implementation?"
 answer = "Yes. testkit::Gen produces a schema-valid request or response for every action of OCPP 1.6, 2.0.1 and 2.1 from a seed, and one mutation away from valid together with the CALLERROR a strict decoder answers. ocpp generate prints the same as JSON lines, so a CSMS or station in any language can be tested with it."
+
+[[faq]]
+question = "How do I support OCPP 1.6, 2.0.1 and 2.1 in one CSMS?"
+answer = "One Csms listener serves all three and negotiates the version per station. observe_v16, observe_v201 and observe_v21 turn each message into the same DomainEvent, so boot, status, authorization, transaction and metering logic is written once. The typed original stays available for version-specific details."
+
+[[faq]]
+question = "How do I tell whether an EV is charging or only occupying the connector?"
+answer = "Call DomainEvent::charging_state. EVConnected and SuspendedEV mean the vehicle is connected and not charging; SuspendedEVSE means the station holds the energy back; Charging means energy flows. OCPP 2.0.1 and 2.1 send the state in TransactionEvent, OCPP 1.6 in StatusNotification. ocpp-kit reads both and warns when a station reports a change without the state."

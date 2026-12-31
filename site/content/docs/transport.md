@@ -1,6 +1,6 @@
 +++
 title = "Tokio transport"
-description = "Charging Station, CSMS and Local Controller over Tokio: subprotocol negotiation, security profiles 0-3, network configuration slots, failover and reconnect back-off."
+description = "Charging station, CSMS and local controller over Tokio: subprotocol negotiation, security profiles 0-3, network failover and reconnect back-off."
 weight = 50
 +++
 

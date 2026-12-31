@@ -4,6 +4,37 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.0] — 2026-12-31
+
+One report for a transaction's start, updates and end, with the charging state on all of them.
+
+### Changed (breaking)
+
+- `DomainEvent::{TransactionStarted, TransactionUpdated, TransactionEnded}` are
+  `DomainEvent::Transaction(TransactionReport)`; `TransactionReport::kind` is the ledger's
+  `EventKind`. `meter_start`, `meter` and `meter_stop` are `energy`, and `transaction_id` is an
+  `Option` on every kind. Match on `Transaction(report)`, or use `DomainEvent::transaction()`.
+- `charging_state` is a `ChargingState`, not a `String`.
+- `station::authorization::IdToken` is `types::IdToken`. `TransactionReport`,
+  `DomainEvent::AuthorizeRequested`, `ledger::TransactionEvent` and `ledger::Record` carry it, so
+  the token's type is no longer lost; `AuthorizeRequested::id_token_type` is gone.
+- `id_token` in a ledger journal or snapshot is `{"value", "kind"}`. A file 0.14 wrote with a token
+  in it is refused, with an error that names it. To migrate, replace each `"id_token":"X"` by
+  `"id_token":{"value":"X"}`.
+
+### Added
+
+- `DomainEvent::charging_state()`: one answer for every version. `StatusChanged::charging_state`
+  is filled from the 1.6 statuses `Charging`, `SuspendedEV` and `SuspendedEVSE`.
+- `WarningKind::MissingChargingState`: a 2.x event triggered by `CablePluggedIn` or
+  `ChargingStateChanged` without the state (E01.FR.18, E02.FR.13).
+
+### Fixed
+
+- The charging state of a 2.x `Started` event was dropped. A session that begins with
+  `EVConnected` looked like one that charges, and the station does not send the state again until
+  it changes.
+
 ## [0.14.0] — 2026-12-28
 
 P-384 end to end, certificate renewal over OCPP, and corrections from an audit against the
@@ -760,6 +791,7 @@ property tests over the engine, the ledger and the composite-schedule calculatio
 interop against an independent implementation; end-to-end tests over real sockets; four
 `cargo fuzz` targets; and `thumbv7em-none-eabihf` (`no_std`) and `wasm32` builds in CI.
 
+[0.15.0]: https://github.com/hupe1980/ocpp-kit/releases/tag/v0.15.0
 [0.14.0]: https://github.com/hupe1980/ocpp-kit/releases/tag/v0.14.0
 [0.13.0]: https://github.com/hupe1980/ocpp-kit/releases/tag/v0.13.0
 [0.12.0]: https://github.com/hupe1980/ocpp-kit/releases/tag/v0.12.0

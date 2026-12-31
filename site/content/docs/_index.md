@@ -1,6 +1,6 @@
 +++
 title = "Documentation"
-description = "How ocpp-kit is put together: typed OCPP messages, OCPP-J framing, a sans-I/O protocol engine, Tokio transports for charging stations, CSMS and local controllers."
+description = "How ocpp-kit is built: typed OCPP messages, OCPP-J framing, a sans-I/O engine, and Tokio transports for charging stations, CSMS and local controllers."
 sort_by = "weight"
 template = "section.html"
 page_template = "page.html"

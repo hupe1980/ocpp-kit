@@ -1,6 +1,6 @@
 +++
 title = "Signed meter values"
-description = "The record a customer may actually be billed for: where each OCPP version hides it, why it is not the protocol's own number, and how to read the public-key field."
+description = "Signed meter values in OCPP: where 1.6, 2.0.1 and 2.1 carry the OCMF or EDL record a customer may be billed for, and how to read its public key."
 weight = 75
 +++
 
@@ -115,12 +115,12 @@ The [version-agnostic events](@/docs/domain.md) carry every signed meter value a
 carried, in arrival order, untouched:
 
 ```rust,no_run
-use ocpp_kit::csms::events::{DomainEvent, observe_v16};
+use ocpp_kit::csms::events::observe_v16;
 use ocpp_kit::v1_6;
 
 # fn example(request: &v1_6::CsRequest) {
-if let DomainEvent::TransactionEnded { signed, .. } = observe_v16(request).event {
-    for reading in &signed {
+if let Some(report) = observe_v16(request).event.transaction() {
+    for reading in &report.signed {
         // Verbatim: the signature covers these bytes, so nothing re-encoded them.
         let _ = (&reading.value.signed_meter_data, &reading.context);
     }

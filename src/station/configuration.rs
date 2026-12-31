@@ -23,7 +23,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use super::name;
+use crate::name;
 
 /// What `ChangeConfiguration` answers (`ConfigurationStatus`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

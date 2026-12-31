@@ -55,7 +55,7 @@ use core::ops::RangeInclusive;
 use serde::{Deserialize, Serialize};
 
 use super::events::SignedReading;
-use crate::types::{DateTime, Decimal, Identity};
+use crate::types::{DateTime, Decimal, IdToken, Identity};
 
 /// Which phase of a transaction an event belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -101,7 +101,7 @@ pub struct TransactionEvent {
     /// billable value. See [`crate::metering`].
     pub signed: Vec<SignedReading>,
     /// The token that authorized the transaction.
-    pub id_token: Option<String>,
+    pub id_token: Option<IdToken>,
     /// Why the transaction stopped, on an `Ended` event.
     pub stopped_reason: Option<String>,
 }
@@ -152,8 +152,8 @@ impl TransactionEvent {
 
     /// Attaches the authorizing token.
     #[must_use]
-    pub fn with_id_token(mut self, id_token: impl Into<String>) -> Self {
-        self.id_token = Some(id_token.into());
+    pub fn with_id_token(mut self, id_token: IdToken) -> Self {
+        self.id_token = Some(id_token);
         self
     }
 
@@ -229,7 +229,7 @@ pub struct Record {
     /// When it ended.
     pub ended_at: Option<DateTime>,
     /// The token that authorized it.
-    pub id_token: Option<String>,
+    pub id_token: Option<IdToken>,
     /// Why it stopped.
     pub stopped_reason: Option<String>,
     /// The reading the transaction started at.
@@ -726,7 +726,7 @@ mod tests {
         let _ = ledger.ingest(
             &event(0, EventKind::Started)
                 .with_meter(decimal!(1000.0))
-                .with_id_token("CARD-1"),
+                .with_id_token(IdToken::new("CARD-1", "ISO14443")),
         );
         let _ = ledger.ingest(
             &event(1, EventKind::Updated)
@@ -743,7 +743,7 @@ mod tests {
             record.energy().map(|e| e.unverified_wh()),
             Some(decimal!(6300))
         );
-        assert_eq!(record.id_token.as_deref(), Some("CARD-1"));
+        assert_eq!(record.id_token, Some(IdToken::new("CARD-1", "ISO14443")));
         assert_eq!(record.stopped_reason.as_deref(), Some("EVDisconnected"));
         assert!(record.had_offline_events);
         assert_eq!(ledger.open(&station()).count(), 0);

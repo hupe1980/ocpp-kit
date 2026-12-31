@@ -197,10 +197,16 @@ fn captures_carry_only_synthetic_identities() {
     }
 }
 
+/// The `ocpp` binary, when this build has one. Cargo names its path without the `cli` feature
+/// too, where nothing or an older build may be.
+fn ocpp() -> Option<&'static str> {
+    option_env!("CARGO_BIN_EXE_ocpp").filter(|_| cfg!(feature = "cli"))
+}
+
 /// The binary agrees with the restatement above, line for line. Only built with `cli`.
 #[test]
 fn the_cli_reports_the_same_lines() {
-    let Some(binary) = option_env!("CARGO_BIN_EXE_ocpp") else {
+    let Some(binary) = ocpp() else {
         eprintln!("ocpp not built (needs the `cli` feature); skipping");
         return;
     };
@@ -245,7 +251,7 @@ fn the_cli_reports_the_same_lines() {
 /// parse or a payload that does not decode.
 #[test]
 fn the_cli_exit_status_follows_the_expectation() {
-    let Some(binary) = option_env!("CARGO_BIN_EXE_ocpp") else {
+    let Some(binary) = ocpp() else {
         return;
     };
     for capture in captures() {

@@ -8,6 +8,7 @@ use core::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::name;
 use crate::validate::{Validate, ValidationPath, Violations};
 
 // ---------------------------------------------------------------------------
@@ -598,6 +599,73 @@ impl fmt::Display for MessageIdError {
 
 #[cfg(feature = "std")]
 impl std::error::Error for MessageIdError {}
+
+/// An `IdToken` as the specification compares it: by value **and** type.
+///
+/// C01.FR.25: "Two `IdTokenType` elements are considered to be equal when they have the same
+/// value for the fields `idToken.idToken` and `idToken.type`"; `additionalInfo` is not
+/// compared. Both compare without case, as `idToken` and the 1.6 `idTag` are case-insensitive
+/// types: `04a2b9` is the card `04A2B9`. The spelling is kept as it came.
+///
+/// The same RFID UID presented as `ISO14443` and as `Local` is two tokens. 1.6 has only the
+/// `idTag`, so its tokens have no type ([`IdToken::tag`]).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IdToken {
+    /// `idToken.idToken` (2.x) or the `idTag` (1.6).
+    pub value: String,
+    /// `idToken.type` as sent (`ISO14443`, `Central`, `eMAID`, …); `None` on 1.6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+name::caseless!(IdToken, |token, state| {
+    name::hash(&token.value, state);
+    if let Some(kind) = &token.kind {
+        name::hash(kind, state);
+    }
+});
+
+impl IdToken {
+    fn compare(&self, other: &Self) -> core::cmp::Ordering {
+        name::compare(&self.value, &other.value)
+            .then_with(|| name::compare_optional(self.kind.as_deref(), other.kind.as_deref()))
+    }
+
+    /// A 2.x token of the given type.
+    #[must_use]
+    pub fn new(value: impl Into<String>, kind: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            kind: Some(kind.into()),
+        }
+    }
+
+    /// A 1.6 `idTag`, which has no type.
+    #[must_use]
+    pub fn tag(value: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            kind: None,
+        }
+    }
+
+    /// Whether this is a `Central` token, which is never cached (C05.FR.02).
+    #[must_use]
+    pub fn is_central(&self) -> bool {
+        self.kind
+            .as_deref()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("Central"))
+    }
+}
+
+impl fmt::Display for IdToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.kind {
+            Some(kind) => write!(f, "{} ({kind})", self.value),
+            None => f.write_str(&self.value),
+        }
+    }
+}
 
 /// Source of outgoing [`MessageId`]s.
 ///

@@ -1,6 +1,6 @@
 +++
 title = "Code generation"
-description = "How src/v1_6, src/v2_0_1 and src/v2_1 are generated from the official OCA JSON schemas, why the output is committed, and the naming rules and schema defects the generator handles."
+description = "How the Rust types for OCPP 1.6, 2.0.1 and 2.1 are generated from the official OCA JSON schemas, and which schema defects the generator handles."
 weight = 140
 +++
 

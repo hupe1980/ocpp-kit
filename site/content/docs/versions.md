@@ -1,6 +1,6 @@
 +++
 title = "Version differences"
-description = "The two dozen places where OCPP 1.6J, 2.0.1 and 2.1 genuinely disagree — framing, error-code spelling, authentication, transaction retries, compression — and how each is modelled."
+description = "Where OCPP 1.6J, 2.0.1 and 2.1 differ: framing, error codes, authentication, transactions, charging profiles and compression, and how each is modelled."
 weight = 90
 +++
 

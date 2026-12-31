@@ -1,6 +1,6 @@
 +++
 title = "Security"
-description = "OCPP security profiles 0 to 3 in Rust: Basic authentication, TLS with rustls, P-384 certificates per OCA-SecAdv-2026-001, certificate renewal over OCPP, and JWS signed messages."
+description = "OCPP security profiles 0 to 3 in Rust: Basic authentication, TLS, P-384 certificates (OCA-SecAdv-2026-001), certificate renewal, and signed messages."
 weight = 110
 +++
 
@@ -55,11 +55,10 @@ rejects a connection from a CSMS that presents a wildcard certificate" (2.x
 `ClientTls::builder().allow_wildcard_server_certificates()` says so.
 
 Profile 0 is for 1.6 fleets that run without the Security Whitepaper. Any peer that knows a
-station's identity can be that station, so it is never a default: a station reaches it only as `SecurityProfile::Unsecured`, and the builder refuses it
-when the station offers any 2.x version — "the Charging Station SHALL authenticate itself to
-the CSMS using HTTP Basic authentication" (A00.FR.202) is the 2.x floor. A CSMS reports a plain
-connection that sent no credentials as profile 0 in `Auth::profile`, so an authenticator can
-refuse it in one comparison.
+station's identity can be that station, so it is never a default: a station reaches it only as
+`SecurityProfile::Unsecured`, and the builder refuses it when the station offers any 2.x version
+(A00.FR.202). A CSMS reports a plain connection that sent no credentials as profile 0 in
+`Auth::profile`, so an authenticator can refuse it in one comparison.
 
 ### No way back down
 
