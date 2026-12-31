@@ -1878,7 +1878,7 @@ mod tests {
         json
     }
 
-    /// SR-001. A fact is on the start, the update and the end alike; the start's charging state
+    /// A fact is on the start, the update and the end alike; the start's charging state
     /// is the one nothing sends again.
     #[test]
     fn every_kind_of_event_reports_the_same_facts() {
@@ -1938,7 +1938,7 @@ mod tests {
         }
     }
 
-    /// SR-002. Only a trigger that reports a change of state makes a missing one a defect: a
+    /// Only a trigger that reports a change of state makes a missing one a defect: a
     /// transaction may start before there is a cable, and an update repeats nothing.
     #[test]
     fn a_change_of_state_without_the_state_is_reported() {

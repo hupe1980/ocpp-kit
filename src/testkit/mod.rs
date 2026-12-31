@@ -8,7 +8,8 @@
 //!   instead of matching over a `Vec<Output>` by hand.
 //! * [`MockCsms`] and [`MockStation`] — a working peer on a loopback port, in one line, that
 //!   records every action it was asked for.
-//! * [`Ev`] and [`Wallbox`] — a vehicle on virtual time, and a station to plug it into.
+//! * [`Ev`] and [`Wallbox`] — a vehicle on virtual time, and a station to plug it into, with a
+//!   meter that signs if you give it a function.
 //! * [`Gen`] — a schema-valid request or response for any action of any version, the same one
 //!   for the same seed, leaning on the schema's boundaries; [`Generate`] does it for one
 //!   typed message. [`Gen::mutate`] and [`Gen::hostile_request`] make it one reported
@@ -45,7 +46,7 @@ pub use mutate::{Hostile, Mutation, MutationKind, NESTING, Verdict, verdict};
 pub use recorder::Recorder;
 pub use sim::Sim;
 #[cfg(all(feature = "v1_6", feature = "v2_0_1", feature = "v2_1"))]
-pub use wallbox::{ID_TAG, Outgoing, Wallbox};
+pub use wallbox::{ID_TAG, MeterReading, Outgoing, Wallbox};
 
 #[cfg(feature = "tokio")]
 mod mock;

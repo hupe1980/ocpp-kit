@@ -1,6 +1,6 @@
 +++
 title = "Tokio transport"
-description = "Charging station, CSMS and local controller over Tokio: subprotocol negotiation, security profiles 0-3, network failover and reconnect back-off."
+description = "Charging station, CSMS and local controller over Tokio: subprotocol negotiation, security profiles 0-3, session tracking, failover and reconnect back-off."
 weight = 50
 +++
 
@@ -247,13 +247,34 @@ agreeing to one is the CSMS's call (§3.2). With `Admission::version(v)` the CSM
 that did not offer it like a version mismatch (`Refusal::VersionNotOffered`). Serve every version
 you implement and pin each station: a station on a newly registered version needs no restart.
 
-The router keeps one session per identity. A station that reconnects after a network partition
-supersedes its own zombie session: the old one is given `supersede_drain` to finish its
-in-flight answer before it is cut, and it can only ever remove *its own* entry from the router,
-never the successor that replaced it. `CsmsHandle::call(&identity, request)` reaches any
-connected station from anywhere in your application. A reconnect is `Opened`, `Superseded`,
-then a late `Closed`; each names its `SessionId`, so compare that before calling a station
-offline.
+### One session per station
+
+`CsmsHandle::call(&identity, request)` reaches any connected station from anywhere in your
+application. A station that reconnects supersedes its own old session, which gets
+`supersede_drain` (5 s) to finish what it is answering. The events are `Superseded` (old), `Opened`
+(new), then `Closed` (old); every `Opened` gets exactly one `Closed`.
+
+**Is the station still on the connection I sent this on?** Compare ids. A new connection has a new
+`SessionId`:
+
+```rust,no_run
+use ocpp_kit::transport::CsmsHandle;
+use ocpp_kit::{types::Identity, v2_1};
+
+# async fn limit(csms: CsmsHandle, station: Identity, profile: v2_1::SetChargingProfileRequest)
+# -> Result<(), Box<dyn std::error::Error>> {
+let session = csms.session(&station).ok_or("offline")?;
+session.call(profile).await?;
+
+// Later: false after a reconnect, and while the station is offline.
+let same = csms.session_id(&station) == session.session_id();
+# let _ = same;
+# Ok(()) }
+```
+
+Send through the `Handle` whose id you keep: `CsmsHandle::call` looks the station up again, and it may
+have reconnected in between. In a handler, `ctx.session_id()` is the connection the request came on.
+Ids count up from 0 in each process, so do not store one without a mark of the process it belongs to.
 
 `CsmsHandle::shutdown(deadline)` drains every session, closes it and makes `Csms::serve` return.
 
@@ -437,8 +458,8 @@ To keep a reference to a handler you install, install an `Arc` of it: `Arc<H>` i
 
 ### Watching a fleet
 
-`CsmsHandle::events()` is one stream for every station. Besides `Opened`, `Closed`,
-`Superseded` and `Refused`, it carries each session's protocol violations, repairs and rate-limit
+`CsmsHandle::events()` is one stream for every station. Besides `Superseded`, `Opened`, `Closed`
+and `Refused`, it carries each session's protocol violations, repairs and rate-limit
 episodes, tagged with the station:
 
 ```rust,no_run

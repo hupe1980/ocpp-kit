@@ -1,6 +1,7 @@
 //! One simulated EVSE that holds an [`Ev`] and speaks OCPP.
 
 use std::string::{String, ToString};
+use std::sync::Arc;
 use std::time::Duration;
 use std::vec::Vec;
 
@@ -9,11 +10,12 @@ use serde_json::value::RawValue;
 use super::ev::{Command, Ev, EvError, EvState, Power, Reading};
 use crate::decode;
 use crate::engine::IncomingRequest;
+use crate::metering::SignedMeterValue;
 use crate::rpc::CallError;
 use crate::smart_charging::{
     ActiveTransaction, ClearCriteria, Profile, ProfileStore, Purpose, RateUnit, Supply,
 };
-use crate::types::{DateTime, Decimal};
+use crate::types::{DateTime, Decimal, IdToken};
 use crate::version::Version;
 
 /// One message the wallbox would send to its CSMS.
@@ -35,6 +37,33 @@ impl Outgoing {
     }
 }
 
+/// What the wallbox's meter signs: both registers at one instant, as the plain samples beside
+/// the record report them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MeterReading {
+    /// Counts the signed readings of this wallbox, from 1 — the pagination of an OCMF record.
+    pub number: u64,
+    /// When it was read.
+    pub at: DateTime,
+    /// `Transaction.Begin`, `Sample.Clock` or `Transaction.End`.
+    pub context: &'static str,
+    /// `Energy.Active.Import.Register`, in Wh. Whole Wh on 1.6.
+    pub import: Decimal,
+    /// `Energy.Active.Export.Register`, in Wh. Whole Wh on 1.6.
+    pub export: Decimal,
+}
+
+/// The function that signs, shared by the clones of a wallbox.
+#[derive(Clone)]
+struct Signer(Arc<dyn Fn(&MeterReading) -> SignedMeterValue + Send + Sync>);
+
+impl std::fmt::Debug for Signer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Signer")
+    }
+}
+
 /// A transaction as the wallbox runs it.
 #[derive(Clone, Debug)]
 struct Tx {
@@ -42,8 +71,10 @@ struct Tx {
     id: Option<String>,
     start: DateTime,
     seq: i32,
-    /// 1.6: unplugged before the CSMS assigned the id — when, and the closing register.
-    held_stop: Option<(DateTime, Decimal)>,
+    /// 1.6: the opening reading. `StartTransaction` has nowhere to put it.
+    opening: Vec<Sample>,
+    /// 1.6: unplugged before the CSMS assigned the id — when, and the closing reading.
+    held_stop: Option<(DateTime, Vec<Sample>)>,
 }
 
 /// A 2.1 profile with V2X periods, which the ceiling calculation does not model.
@@ -106,6 +137,10 @@ pub struct Wallbox {
     step: Duration,
     sample_every: Option<Duration>,
     since_sample: Duration,
+    clock_every: Option<Duration>,
+    signer: Option<Signer>,
+    signed: u64,
+    id_token: Option<IdToken>,
     supply: Supply,
     max_current: Decimal,
     profiles: ProfileStore,
@@ -119,10 +154,16 @@ pub struct Wallbox {
     register: Decimal,
     export_register: Decimal,
     at_plug: (Decimal, Decimal),
+    /// Whether the vehicle of this session can feed back.
+    bidirectional: bool,
     out: Vec<Outgoing>,
 }
 
-/// The id tag a 1.6 wallbox starts its free-charging transactions with.
+/// A day, which the clock-aligned intervals divide (2.1 §2.8.17).
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// The id tag a 1.6 wallbox starts its transactions with unless
+/// [`Wallbox::id_token`] sets another.
 pub const ID_TAG: &str = "SIMULATED";
 
 impl Wallbox {
@@ -147,6 +188,10 @@ impl Wallbox {
             step: Duration::from_secs(1),
             sample_every: Some(Duration::from_secs(60)),
             since_sample: Duration::ZERO,
+            clock_every: None,
+            signer: None,
+            signed: 0,
+            id_token: None,
             supply: Supply::default(),
             max_current: Decimal::from(32),
             profiles: ProfileStore::new(version),
@@ -160,6 +205,7 @@ impl Wallbox {
             register: Decimal::ZERO,
             export_register: Decimal::ZERO,
             at_plug: (Decimal::ZERO, Decimal::ZERO),
+            bidirectional: false,
             out: Vec::new(),
         }
     }
@@ -182,6 +228,71 @@ impl Wallbox {
     #[must_use]
     pub fn sample_every(mut self, every: Option<Duration>) -> Self {
         self.sample_every = every.filter(|every| !every.is_zero());
+        self
+    }
+
+    /// How often a transaction reports clock-aligned meter values (`Sample.Clock`), counted from
+    /// midnight UTC: every 900 s is 00:00, 00:15, 00:30 … Default `None`, never.
+    #[must_use]
+    pub fn clock_every(mut self, every: Option<Duration>) -> Self {
+        self.clock_every = every.filter(|every| every.as_millis() > 0);
+        self
+    }
+
+    /// Gives the wallbox a meter that signs. `sign` gets the registers at the start, at every
+    /// [`clock_every`](Self::clock_every) boundary and at the end of a transaction, and what it
+    /// returns goes out with the import register of that instant: as `signedMeterValue` on 2.x,
+    /// as a `SignedData` sample on 1.6, where the start and the end both arrive in
+    /// `StopTransaction.transactionData`. Periodic samples stay unsigned.
+    ///
+    /// The format and the key are yours:
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use ocpp_kit::Version;
+    /// use ocpp_kit::metering::SignedMeterValue;
+    /// use ocpp_kit::testkit::{Ev, Wallbox};
+    ///
+    /// let mut wallbox = Wallbox::new(Version::V2_1, "2026-10-05T08:07:00Z".parse()?)
+    ///     .clock_every(Some(Duration::from_secs(900)))
+    ///     .sign_with(|reading| {
+    ///         let record = format!("{}|{}|{}", reading.number, reading.import, reading.export);
+    ///         SignedMeterValue::new(record).with_encoding_method("MY-METER")
+    ///     });
+    /// let mut sent = wallbox.plug_in(Ev::builder().soc(80).bidirectional(10_000).build())?;
+    /// sent.extend(wallbox.advance(Duration::from_secs(1800)));
+    /// sent.extend(wallbox.unplug()?.0);
+    /// let signed = sent.iter().filter(|out| out.payload.contains("signedMeterValue"));
+    /// assert_eq!(signed.count(), 4); // the start, 08:15, 08:30 and the end
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// The wallbox panics when it is to send a record its version cannot carry: 2.x requires the
+    /// encoding method, 2.0.1 the signing method and the public key as well.
+    #[must_use]
+    pub fn sign_with(
+        mut self,
+        sign: impl Fn(&MeterReading) -> SignedMeterValue + Send + Sync + 'static,
+    ) -> Self {
+        self.signer = Some(Signer(Arc::new(sign)));
+        self
+    }
+
+    /// Where the meter's registers stand, in Wh. Default 0 and 0.
+    #[must_use]
+    pub fn meter_start(mut self, import: impl Into<Decimal>, export: impl Into<Decimal>) -> Self {
+        self.register = import.into();
+        self.export_register = export.into();
+        self
+    }
+
+    /// The token presented at the start of every transaction. Default: none on 2.x, [`ID_TAG`]
+    /// on 1.6. A token without a type is sent as `Central` on 2.x.
+    #[must_use]
+    pub fn id_token(mut self, token: IdToken) -> Self {
+        self.id_token = Some(token);
         self
     }
 
@@ -247,6 +358,7 @@ impl Wallbox {
         }
         let reading = ev.reading();
         self.at_plug = (reading.imported, reading.exported);
+        self.bidirectional = ev.max_discharge_power().is_some();
         self.ev = Some(ev);
         self.transactions += 1;
         self.since_sample = Duration::ZERO;
@@ -256,6 +368,7 @@ impl Wallbox {
             id,
             start: self.now,
             seq: 0,
+            opening: Vec::new(),
             held_stop: None,
         });
         self.last_state = Some(self.state_name());
@@ -274,8 +387,7 @@ impl Wallbox {
             return Err(EvError::NotPlugged);
         };
         let reading = ev.reading();
-        self.register = self.register_at(&reading).0;
-        self.export_register = self.register_at(&reading).1;
+        (self.register, self.export_register) = self.register_at(&reading);
         ev.unplug()?;
         self.emit_unplug();
         if let Some(id) = self.tx.as_ref().and_then(|tx| tx.id.clone()) {
@@ -298,7 +410,8 @@ impl Wallbox {
     pub fn advance(&mut self, by: Duration) -> Vec<Outgoing> {
         let mut left = by;
         while !left.is_zero() {
-            let step = left.min(self.step);
+            let to_clock = self.until_clock();
+            let step = to_clock.map_or(left.min(self.step), |due| due.min(left).min(self.step));
             self.tick();
             if let Some(ev) = &mut self.ev {
                 ev.advance(step);
@@ -312,7 +425,7 @@ impl Wallbox {
                     .unwrap_or(self.now.timestamp()),
             );
             left -= step;
-            self.after_step(step);
+            self.after_step(step, to_clock == Some(step));
         }
         self.tick();
         std::mem::take(&mut self.out)
@@ -360,6 +473,15 @@ impl Wallbox {
         }
         let _ = (action, payload);
         std::mem::take(&mut self.out)
+    }
+
+    /// How long until the next clock-aligned reading of the transaction. Never zero.
+    fn until_clock(&self) -> Option<Duration> {
+        let every = i64::try_from(self.clock_every?.as_millis()).unwrap_or(DAY_MS);
+        self.ev.as_ref()?;
+        let into_day = self.now.timestamp().as_millisecond().rem_euclid(DAY_MS);
+        let due = (into_day / every + 1).saturating_mul(every).min(DAY_MS);
+        Some(Duration::from_millis((due - into_day).unsigned_abs()))
     }
 
     /// The registers at `reading`: import and export, in Wh.
@@ -410,11 +532,11 @@ impl Wallbox {
             ev.command(command);
         }
         if changed && self.version != Version::V1_6 {
-            self.emit_tx_update("ChargingRateChanged", false);
+            self.emit_tx_update("ChargingRateChanged");
         }
     }
 
-    fn after_step(&mut self, step: Duration) {
+    fn after_step(&mut self, step: Duration, clock: bool) {
         if self.ev.is_none() {
             return;
         }
@@ -426,21 +548,31 @@ impl Wallbox {
                     #[cfg(feature = "v1_6")]
                     v16::status(self, state);
                 }
-                _ => self.emit_tx_update("ChargingStateChanged", false),
+                _ => self.emit_tx_update("ChargingStateChanged"),
             }
         }
         if let Some(every) = self.sample_every {
             self.since_sample += step;
             if self.since_sample >= every {
                 self.since_sample -= every;
-                match self.version {
-                    Version::V1_6 => {
-                        #[cfg(feature = "v1_6")]
-                        v16::meter_values(self);
-                    }
-                    _ => self.emit_tx_update("MeterValuePeriodic", true),
-                }
+                self.emit_sample("MeterValuePeriodic", "Sample.Periodic");
             }
+        }
+        if clock {
+            self.emit_sample("MeterValueClock", "Sample.Clock");
+        }
+    }
+
+    fn emit_sample(&mut self, trigger: &'static str, context: &'static str) {
+        match self.version {
+            Version::V1_6 => {
+                #[cfg(feature = "v1_6")]
+                v16::meter_values(self, context);
+            }
+            _ => self.emit_tx(TxEvent::Updated {
+                trigger,
+                context: Some(context),
+            }),
         }
     }
 
@@ -583,19 +715,20 @@ impl Wallbox {
         }
     }
 
-    fn samples(&self, context: &'static str, full: bool) -> Vec<Sample> {
-        let Some(ev) = &self.ev else {
-            // Unplugged: the closing register is all there is.
-            return vec![Sample::new(
-                "Energy.Active.Import.Register",
-                None,
-                self.register,
-                "Wh",
-                context,
-            )];
-        };
-        let reading = ev.reading();
-        let (import, export) = self.register_at(&reading);
+    /// The registers now, signed if the meter signs readings of this `context`: import, and
+    /// export when the vehicle can feed back.
+    fn registers(&mut self, context: &'static str) -> Vec<Sample> {
+        let (mut import, mut export) = self
+            .ev
+            .as_ref()
+            // Unplugged: where the registers stopped.
+            .map_or((self.register, self.export_register), |ev| {
+                self.register_at(&ev.reading())
+            });
+        #[cfg(feature = "v1_6")]
+        if self.version == Version::V1_6 {
+            (import, export) = (v16::whole_wh(import), v16::whole_wh(export));
+        }
         let mut samples = vec![Sample::new(
             "Energy.Active.Import.Register",
             None,
@@ -603,9 +736,39 @@ impl Wallbox {
             "Wh",
             context,
         )];
-        if !full {
-            return samples;
+        if let Some(Signer(sign)) = self
+            .signer
+            .as_ref()
+            .filter(|_| context != "Sample.Periodic")
+        {
+            self.signed += 1;
+            samples[0].signed = Some(sign(&MeterReading {
+                number: self.signed,
+                at: self.now,
+                context,
+                import: import.normalized(),
+                export: export.normalized(),
+            }));
         }
+        if self.bidirectional {
+            samples.push(Sample::new(
+                "Energy.Active.Export.Register",
+                None,
+                export,
+                "Wh",
+                context,
+            ));
+        }
+        samples
+    }
+
+    /// The registers, and what the vehicle does right now.
+    fn samples(&mut self, context: &'static str) -> Vec<Sample> {
+        let mut samples = self.registers(context);
+        let Some(ev) = &self.ev else {
+            return samples;
+        };
+        let reading = ev.reading();
         let power = reading.power;
         samples.push(Sample::new(
             "Power.Active.Import",
@@ -626,14 +789,7 @@ impl Wallbox {
                 context,
             ));
         }
-        if ev.max_discharge_power().is_some() {
-            samples.push(Sample::new(
-                "Energy.Active.Export.Register",
-                None,
-                export,
-                "Wh",
-                context,
-            ));
+        if self.bidirectional {
             samples.push(Sample::new(
                 "Power.Active.Export",
                 None,
@@ -690,8 +846,11 @@ impl Wallbox {
         self.emit_tx(TxEvent::Started);
     }
 
-    fn emit_tx_update(&mut self, trigger: &'static str, full: bool) {
-        self.emit_tx(TxEvent::Updated { trigger, full });
+    fn emit_tx_update(&mut self, trigger: &'static str) {
+        self.emit_tx(TxEvent::Updated {
+            trigger,
+            context: None,
+        });
     }
 
     fn emit_tx(&mut self, event: TxEvent) {
@@ -707,25 +866,21 @@ impl Wallbox {
                 "CablePluggedIn",
                 "EVConnected",
                 None,
-                self.samples("Transaction.Begin", false),
+                self.registers("Transaction.Begin"),
             ),
-            TxEvent::Updated { trigger, full } => (
+            TxEvent::Updated { trigger, context } => (
                 "Updated",
                 trigger,
                 self.state_name(),
                 None,
-                if full {
-                    self.samples("Sample.Periodic", true)
-                } else {
-                    Vec::new()
-                },
+                context.map_or_else(Vec::new, |context| self.samples(context)),
             ),
             TxEvent::Ended => (
                 "Ended",
                 "EVCommunicationLost",
                 "Idle",
                 Some("EVDisconnected"),
-                self.samples("Transaction.End", false),
+                self.registers("Transaction.End"),
             ),
         };
         let event = TxEventIn {
@@ -736,6 +891,7 @@ impl Wallbox {
             state,
             stopped,
             samples: &samples,
+            token: self.id_token.as_ref().filter(|_| kind == "Started"),
             at: self.now,
             evse: self.evse_id,
         };
@@ -797,7 +953,11 @@ impl Wallbox {
 #[derive(Clone, Copy)]
 enum TxEvent {
     Started,
-    Updated { trigger: &'static str, full: bool },
+    Updated {
+        trigger: &'static str,
+        /// Of the samples it carries, if any.
+        context: Option<&'static str>,
+    },
     Ended,
 }
 
@@ -810,6 +970,7 @@ struct TxEventIn<'a> {
     state: &'static str,
     stopped: Option<&'static str>,
     samples: &'a [Sample],
+    token: Option<&'a IdToken>,
     at: DateTime,
     evse: u32,
 }
@@ -822,6 +983,8 @@ struct Sample {
     value: Decimal,
     unit: &'static str,
     context: &'static str,
+    /// The meter's record of this instant, on the import register.
+    signed: Option<SignedMeterValue>,
 }
 
 impl Sample {
@@ -838,8 +1001,14 @@ impl Sample {
             value,
             unit,
             context,
+            signed: None,
         }
     }
+}
+
+/// A record in the shape a version has for it, or a panic that names what the test left out.
+fn carried<T>(record: Result<T, crate::metering::MissingField>) -> T {
+    record.unwrap_or_else(|missing| panic!("the wallbox's meter signed without it: {missing}"))
 }
 
 /// A purpose as any version spells it.
@@ -900,8 +1069,8 @@ fn int(value: Decimal) -> i32 {
 #[cfg(feature = "v1_6")]
 mod v16 {
     use super::{
-        CallError, Decimal, ID_TAG, Outgoing, Profile, Sample, String, ToString, Vec, Wallbox,
-        criteria, decode, int, json,
+        CallError, DateTime, Decimal, ID_TAG, Outgoing, Profile, Sample, String, ToString, Vec,
+        Wallbox, criteria, decode, int, json,
     };
     use crate::v1_6 as w;
 
@@ -963,29 +1132,34 @@ mod v16 {
     /// 1.6 §6.45/§6.49: `meterStart` and `meterStop` are integers in Wh, so every register the
     /// station reports is whole Wh — truncated, as a register counts: a Wh appears once it is
     /// complete, and a billable figure never runs ahead of the energy delivered.
-    pub(super) fn whole_wh(register: Decimal) -> i32 {
-        int(register.trunc_to(0).unwrap_or(register))
+    pub(super) fn whole_wh(register: Decimal) -> Decimal {
+        register.trunc_to(0).unwrap_or(register)
     }
 
-    fn is_register(measurand: &str) -> bool {
-        measurand.starts_with("Energy.") && measurand.ends_with(".Register")
+    /// `meterStart` or `meterStop`: the import register, which leads every reading.
+    fn meter(reading: &[Sample]) -> i32 {
+        reading.first().map_or(0, |import| int(import.value))
     }
 
     fn connector(wb: &Wallbox) -> i32 {
         i32::try_from(wb.evse_id).unwrap_or(1)
     }
 
-    fn register(wb: &Wallbox) -> Decimal {
-        wb.ev
+    fn id_tag(wb: &Wallbox) -> String {
+        wb.id_token
             .as_ref()
-            .map_or(wb.register, |ev| wb.register_at(&ev.reading()).0)
+            .map_or_else(|| ID_TAG.into(), |token| token.value.clone())
     }
 
     pub(super) fn plug_in(wb: &mut Wallbox) {
         status(wb, "Preparing");
+        let opening = wb.registers("Transaction.Begin");
         let start =
-            w::StartTransactionRequest::new(connector(wb), ID_TAG, whole_wh(register(wb)), wb.now);
+            w::StartTransactionRequest::new(connector(wb), id_tag(wb), meter(&opening), wb.now);
         wb.out.push(Outgoing::new("StartTransaction", &start));
+        if let Some(tx) = &mut wb.tx {
+            tx.opening = opening;
+        }
     }
 
     pub(super) fn answered(wb: &mut Wallbox, payload: &str) {
@@ -996,8 +1170,8 @@ mod v16 {
             return;
         };
         tx.id = Some(response.transaction_id.to_string());
-        if let Some((at, register)) = tx.held_stop {
-            stop(wb, at, register);
+        if let Some((at, closing)) = tx.held_stop.take() {
+            stop(wb, at, &closing);
             wb.tx = None;
         }
     }
@@ -1005,24 +1179,24 @@ mod v16 {
     fn sampled(samples: &[Sample]) -> Vec<w::SampledValue> {
         samples
             .iter()
-            .map(|s| {
-                // One register value per instant: the same whole Wh `meterStop` carries.
-                let value = if is_register(s.measurand) {
-                    Decimal::from(whole_wh(s.value))
-                } else {
-                    s.value
-                };
-                let mut value = w::SampledValue::new(value.to_string());
-                value.measurand = Some(w::Measurand::from_wire(s.measurand));
-                value.phase = s.phase.map(w::Phase::from_wire);
+            .flat_map(|s| {
+                let mut value = w::SampledValue::new(s.value.to_string());
                 value.unit = Some(w::UnitOfMeasure::from_wire(s.unit));
-                value.context = Some(w::ReadingContext::from_wire(s.context));
-                value
+                let signed = s.signed.as_ref().map(w::SampledValue::signed);
+                [Some(value), signed]
+                    .into_iter()
+                    .flatten()
+                    .map(|mut value| {
+                        value.measurand = Some(w::Measurand::from_wire(s.measurand));
+                        value.phase = s.phase.map(w::Phase::from_wire);
+                        value.context = Some(w::ReadingContext::from_wire(s.context));
+                        value
+                    })
             })
             .collect()
     }
 
-    pub(super) fn meter_values(wb: &mut Wallbox) {
+    pub(super) fn meter_values(wb: &mut Wallbox, context: &'static str) {
         // Never with an id the CSMS did not assign: before the answer, the sample is skipped.
         let Some(id) = wb
             .tx
@@ -1031,34 +1205,40 @@ mod v16 {
         else {
             return;
         };
-        let values = sampled(&wb.samples("Sample.Periodic", true));
+        let values = sampled(&wb.samples(context));
         let mut request =
             w::MeterValuesRequest::new(connector(wb), vec![w::MeterValue::new(wb.now, values)]);
         request.transaction_id = Some(id);
         wb.out.push(Outgoing::new("MeterValues", &request));
     }
 
-    /// `StopTransaction` as of `at`, with the register as it stood then.
-    fn stop(wb: &mut Wallbox, at: crate::types::DateTime, register: Decimal) {
-        let Some(id) = wb
-            .tx
-            .as_ref()
-            .and_then(|tx| tx.id.as_deref()?.parse::<i32>().ok())
-        else {
+    /// `StopTransaction` as of `at`, with the registers as they stood then.
+    ///
+    /// `transactionData` carries both ends when they say more than `meterStart` and `meterStop`:
+    /// a signature (*Signed Meter Values in OCPP* §3.2.1), or an export register.
+    fn stop(wb: &mut Wallbox, at: DateTime, closing: &[Sample]) {
+        let Some(tx) = &wb.tx else { return };
+        let Some(id) = tx.id.as_deref().and_then(|id| id.parse::<i32>().ok()) else {
             return;
         };
-        let mut request = w::StopTransactionRequest::new(whole_wh(register), at, id);
+        let mut request = w::StopTransactionRequest::new(meter(closing), at, id);
         request.reason = Some(w::Reason::EVDisconnected);
-        request.id_tag = Some(ID_TAG.into());
+        request.id_tag = Some(id_tag(wb));
+        if closing.len() > 1 || closing.iter().any(|s| s.signed.is_some()) {
+            request.transaction_data = Some(vec![
+                w::MeterValue::new(tx.start, sampled(&tx.opening)),
+                w::MeterValue::new(at, sampled(closing)),
+            ]);
+        }
         wb.out.push(Outgoing::new("StopTransaction", &request));
     }
 
     pub(super) fn unplug(wb: &mut Wallbox) {
         status(wb, "Finishing");
-        let (at, register) = (wb.now, wb.register);
+        let (at, closing) = (wb.now, wb.registers("Transaction.End"));
         match wb.tx.as_mut() {
-            Some(tx) if tx.id.is_none() => tx.held_stop = Some((at, register)),
-            Some(_) => stop(wb, at, register),
+            Some(tx) if tx.id.is_none() => tx.held_stop = Some((at, closing)),
+            Some(_) => stop(wb, at, &closing),
             None => {}
         }
         status(wb, "Available");
@@ -1067,7 +1247,7 @@ mod v16 {
 
 /// The 2.x messages, spelled once for two type sets that share their shape.
 macro_rules! wallbox_2x {
-    ($module:ident, $version:ident, $v2x:path) => {
+    ($module:ident, $version:ident, $v2x:path, $token_type:path) => {
         mod $module {
             use super::{
                 CallError, FromWire, Outgoing, Profile, Sample, String, TxEventIn, Wallbox,
@@ -1096,6 +1276,10 @@ macro_rules! wallbox_2x {
                         let mut unit = w::UnitOfMeasure::new();
                         unit.unit = Some(s.unit.into());
                         value.unit_of_measure = Some(unit);
+                        value.signed_meter_value = s
+                            .signed
+                            .as_ref()
+                            .map(|record| super::carried(record.try_into()));
                         value
                     })
                     .collect()
@@ -1112,6 +1296,10 @@ macro_rules! wallbox_2x {
                     event.seq,
                     info,
                 );
+                request.id_token = event.token.map(|token| {
+                    let kind = token.kind.as_deref().unwrap_or("Central");
+                    w::IdToken::new(token.value.clone(), $token_type(kind))
+                });
                 if event.kind == "Started" {
                     let mut evse = w::EVSE::new(i32::try_from(event.evse).unwrap_or(1));
                     evse.connector_id = Some(1);
@@ -1189,10 +1377,15 @@ impl FromWire<crate::v2_1::ChargingProfile> for Profile {
 }
 
 #[cfg(feature = "v2_0_1")]
-wallbox_2x!(v201_common, v2_0_1, super::install_v2x_201);
+wallbox_2x!(
+    v201_common,
+    v2_0_1,
+    super::install_v2x_201,
+    w::IdTokenEnum::from_wire
+);
 
 #[cfg(feature = "v2_1")]
-wallbox_2x!(v21_common, v2_1, super::v21::install);
+wallbox_2x!(v21_common, v2_1, super::v21::install, String::from);
 
 #[cfg(feature = "v2_0_1")]
 mod v201 {

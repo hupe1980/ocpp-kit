@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt as _;
-use ocpp_kit::engine::{Backoff, CallFailure, FileStore, IncomingRequest};
+use ocpp_kit::engine::{Backoff, CallFailure, CloseReason, FileStore, IncomingRequest};
 use ocpp_kit::rpc::CallError;
 use ocpp_kit::transport::{
     AcceptEveryStation, Admission, Auth, AuthOutcome, BasicAuthPassword, BoxFuture, Csms,
-    CsmsBuilder, CsmsHandle, Ctx, Event, Handle, Handler, LocalController, LocalControllerBuilder,
-    NetworkProfile, NetworkProfiles, Refusal, SecurityProfile, SessionEvent, Station,
-    StationBuilder, TransportError,
+    CsmsBuilder, CsmsHandle, Ctx, DisconnectReason, Event, Handle, Handler, LocalController,
+    LocalControllerBuilder, NetworkProfile, NetworkProfiles, Refusal, SecurityProfile,
+    SessionEvent, SessionId, Station, StationBuilder, TransportError,
 };
 use ocpp_kit::types::{DateTime, Identity};
 use ocpp_kit::{RawValue, Version, v2_1};
@@ -700,5 +700,106 @@ async fn a_talkative_peer_still_reads_the_close_frame() {
         );
         drop(socket);
         stopping.await.unwrap();
+    }
+}
+
+/// Records the session each request arrived on.
+struct Arrivals(std::sync::Mutex<Vec<Option<SessionId>>>);
+
+impl Handler for Arrivals {
+    fn on_request(
+        &self,
+        ctx: Ctx,
+        request: IncomingRequest,
+    ) -> BoxFuture<'_, Result<Box<RawValue>, CallError>> {
+        self.0.lock().unwrap().push(ctx.session_id());
+        Box::pin(async move { Err(CallError::not_implemented(&request.action)) })
+    }
+}
+
+/// "Is the station still on the connection I sent this on?" — asked of the station, of the
+/// handle it was sent through, and of the request that came in.
+#[tokio::test]
+async fn a_session_names_itself_until_it_ends() {
+    let arrivals = Arc::new(Arrivals(std::sync::Mutex::default()));
+    let handler = arrivals.clone();
+    let (addr, csms) = csms(|builder| builder.handler(handler)).await;
+    let mut events = csms.events();
+    let mut opened = async || loop {
+        if let Some(SessionEvent::Opened { session, .. }) = events.recv().await {
+            // Asked the moment the event is there.
+            return (session, csms.session_id(&identity("CS-1")));
+        }
+    };
+    assert_eq!(csms.session_id(&identity("CS-1")), None);
+
+    let (mut first, _) = raw_client(addr, "/ocpp/CS-1", "").await;
+    let (first_id, asked) = opened().await;
+    assert_eq!(asked, Some(first_id));
+    let sent_on = session(&csms, "CS-1").await;
+    assert_eq!(sent_on.session_id(), Some(first_id));
+    first
+        .write_all(&masked(1, br#"[2,"1","Heartbeat",{}]"#))
+        .await
+        .unwrap();
+    read_text(&mut first).await;
+    assert_eq!(*arrivals.0.lock().unwrap(), [Some(first_id)]);
+
+    let (second, _) = raw_client(addr, "/ocpp/CS-1", "").await;
+    let (second_id, asked) = opened().await;
+    assert_eq!(asked, Some(second_id));
+    assert!(second_id > first_id);
+    assert_eq!(sent_on.session_id(), Some(first_id), "still the old one");
+
+    drop(second);
+    eventually("the station is gone", || {
+        csms.session_id(&identity("CS-1")).is_none()
+    })
+    .await;
+    assert_eq!(sent_on.session_id(), Some(first_id));
+
+    let station = station(format!("ws://{addr}/ocpp")).build().unwrap();
+    assert_eq!(station.spawn().unwrap().session_id(), None);
+}
+
+/// A superseded session that has to be cut is reported `Closed` like any other: one that waits
+/// for an answer, and one whose station has also stopped reading.
+#[tokio::test]
+async fn a_superseded_session_that_does_not_drain_is_reported_closed_once() {
+    for stopped_reading in [false, true] {
+        let (addr, csms) = csms(|builder| builder.supersede_drain(ms(100))).await;
+        let mut events = csms.events();
+        let (_first, _) = raw_client(addr, "/ocpp/CS-1", "").await;
+        let handle = session(&csms, "CS-1").await;
+        let old = handle.session_id().unwrap();
+        let payload = if stopped_reading { 20_000_000 } else { 1 };
+        let data = serde_json::Value::String("x".repeat(payload));
+        let caller = handle.clone();
+        let call = tokio::spawn(async move {
+            caller
+                .call(v2_1::DataTransferRequest::new("v").with_data(data))
+                .await
+        });
+        eventually("the call is under way", || handle.state().queued == 0).await;
+        sleep(ms(200)).await;
+        let (_second, _) = raw_client(addr, "/ocpp/CS-1", "").await;
+
+        let mut closed = Vec::new();
+        let _ = timeout(secs(3), async {
+            loop {
+                if let Some(SessionEvent::Closed {
+                    session, reason, ..
+                }) = events.recv().await
+                {
+                    closed.push((session, reason));
+                }
+            }
+        })
+        .await;
+        let timed_out = DisconnectReason::Closed(CloseReason::DrainTimedOut);
+        assert_eq!(closed, [(old, timed_out)], "{stopped_reading}");
+        assert!(handle.ended().is_some_and(|ended| ended.is_requested()));
+        assert!(call.await.unwrap().is_err());
+        assert!(csms.session_id(&identity("CS-1")) > Some(old));
     }
 }
