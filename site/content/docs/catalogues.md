@@ -1,6 +1,6 @@
 +++
 title = "Standard catalogues"
-description = "OCPP 2.1's security events with their criticality, 74 standardized components with 458 variables, and the standardized reason codes — extracted from Part 2 Appendices."
+description = "OCPP 2.1 security events with their criticality, 74 standardized components with 458 variables, and the standardized reason codes, as Rust constants."
 weight = 80
 +++
 

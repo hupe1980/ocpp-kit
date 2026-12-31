@@ -10,6 +10,7 @@ mod support;
 use std::time::Duration;
 
 use ocpp_kit::csms::events::{DomainEvent, observe_v16, observe_v21, observe_v201};
+use ocpp_kit::csms::ledger::EventKind;
 use ocpp_kit::csms::telemetry::{Total, measurand};
 use ocpp_kit::decode::DecodeOptions;
 use ocpp_kit::rpc::ErrorCode;
@@ -64,12 +65,8 @@ fn check_all(version: Version, sent: &[Outgoing]) -> Vec<i32> {
     for out in sent {
         let event = received(version, out);
         if out.action == "TransactionEvent" {
-            match event {
-                DomainEvent::TransactionStarted { seq_no, .. }
-                | DomainEvent::TransactionUpdated { seq_no, .. }
-                | DomainEvent::TransactionEnded { seq_no, .. } => seq.push(seq_no.unwrap()),
-                other => panic!("a TransactionEvent read as {other:?}"),
-            }
+            let report = event.transaction().expect("a transaction report");
+            seq.push(report.seq_no.unwrap());
         }
     }
     seq
@@ -200,16 +197,12 @@ fn plugging_in_on_2x_starts_a_transaction_and_reports_the_needs() {
                 "NotifyEVChargingNeeds"
             ]
         );
-        let DomainEvent::TransactionStarted {
-            transaction_id,
-            meter_start,
-            ..
-        } = received(version, &sent[1])
-        else {
-            panic!("not a start");
-        };
-        assert_eq!(transaction_id.as_deref(), Some("SIM-1"));
-        assert_eq!(meter_start.unwrap().wh, Decimal::ZERO);
+        let event = received(version, &sent[1]);
+        let start = event.transaction().expect("a transaction report");
+        assert_eq!(start.kind, EventKind::Started);
+        assert_eq!(start.transaction_id.as_deref(), Some("SIM-1"));
+        assert_eq!(start.energy.as_ref().unwrap().wh, Decimal::ZERO);
+        assert!(start.charging_state.as_ref().unwrap().is_known());
 
         // What the planner reads back: 20 % of 50 kWh, 6–16 A on three phases.
         let needs = if version == Version::V2_0_1 {
@@ -256,15 +249,10 @@ fn on_16_no_sample_carries_an_id_the_csms_did_not_assign() {
         r#"{"transactionId":7,"idTagInfo":{"status":"Accepted"}}"#,
     );
     assert_eq!(actions(&released), ["StopTransaction"]);
-    let DomainEvent::TransactionEnded {
-        transaction_id,
-        stopped_reason,
-        ..
-    } = received(Version::V1_6, &released[0])
-    else {
-        panic!("not an end");
-    };
-    assert_eq!(transaction_id, "7");
+    let event = received(Version::V1_6, &released[0]);
+    let end = event.transaction().expect("a transaction report");
+    assert_eq!(end.kind, EventKind::Ended);
+    assert_eq!(end.transaction_id.as_deref(), Some("7"));
     assert!(
         released[0]
             .payload
@@ -272,7 +260,7 @@ fn on_16_no_sample_carries_an_id_the_csms_did_not_assign() {
         "{}",
         released[0].payload
     );
-    assert_eq!(stopped_reason.as_deref(), Some("EVDisconnected"));
+    assert_eq!(end.stopped_reason.as_deref(), Some("EVDisconnected"));
     check_all(Version::V1_6, &[before, unplugged].concat());
 }
 

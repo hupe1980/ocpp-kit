@@ -1,6 +1,6 @@
 +++
 title = "The ocpp tool"
-description = "Validate a payload, generate valid and hostile ones, explain an OCPP-J frame, replay a capture in CI, browse the action catalogue, and run a mock CSMS or charging station."
+description = "The ocpp command line tool: validate and generate OCPP payloads, explain frames, replay captures in CI, and run a mock CSMS or charging station."
 weight = 130
 +++
 

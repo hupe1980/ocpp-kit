@@ -14,11 +14,12 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use super::ledger::EventKind;
 #[cfg(any(feature = "v1_6", feature = "v2_0_1", feature = "v2_1"))]
 use super::telemetry::Measurement;
 use super::telemetry::Measurements;
 use crate::metering::SignedMeterValue;
-use crate::types::{DateTime, Decimal};
+use crate::types::{DateTime, Decimal, IdToken};
 use crate::version::Version;
 
 /// What a Charging Station told the CSMS, in version-neutral terms.
@@ -48,6 +49,10 @@ pub enum DomainEvent {
         connector_id: Option<i32>,
         /// The new status.
         status: String,
+        /// Whether energy is flowing, when the status says so: 1.6 reports `Charging`,
+        /// `SuspendedEV` and `SuspendedEVSE` here rather than on the transaction. `None` for
+        /// every other status, and in 2.x.
+        charging_state: Option<ChargingState>,
         /// The 1.6 `errorCode`; 2.x reports faults through `NotifyEvent` instead.
         error_code: Option<String>,
         /// When it changed.
@@ -56,107 +61,10 @@ pub enum DomainEvent {
     /// A token was presented and the station is asking whether it may charge.
     AuthorizeRequested {
         /// The token.
-        id_token: String,
-        /// Its type, in 2.x.
-        id_token_type: Option<String>,
+        id_token: IdToken,
     },
-    /// A transaction began.
-    TransactionStarted {
-        /// The transaction id. 1.6 assigns it in the *response*, so it is `None` here.
-        transaction_id: Option<String>,
-        /// The EVSE the transaction is at. 1.6 has no EVSEs; see
-        /// [`connector_id`](Self::TransactionStarted::connector_id).
-        evse_id: Option<i32>,
-        /// The connector, when the version or the message names one. 1.6's
-        /// `StartTransaction.connectorId` is mandatory, so this is always set there.
-        connector_id: Option<i32>,
-        /// The event's position in the transaction; 1.6 has none.
-        seq_no: Option<i32>,
-        /// The authorizing token.
-        id_token: Option<String>,
-        /// Whether the station was offline when it happened; 1.6 does not say, so `false`.
-        offline: bool,
-        /// The energy register at the start.
-        meter_start: Option<EnergyReading>,
-        /// Every signed meter value the event carried, in the order they arrived.
-        signed: Vec<SignedReading>,
-        /// Every sampled value the event carried — current, power, voltage per phase — with
-        /// the specification's defaults applied. See [`telemetry`](super::telemetry).
-        measurements: Measurements,
-        /// When it started.
-        timestamp: DateTime,
-    },
-    /// Something changed during a transaction.
-    TransactionUpdated {
-        /// The transaction id.
-        transaction_id: String,
-        /// The EVSE the transaction is at. 1.6 has no EVSEs; see
-        /// [`connector_id`](Self::TransactionUpdated::connector_id).
-        evse_id: Option<i32>,
-        /// The connector, when the version or the message names one.
-        connector_id: Option<i32>,
-        /// The station's own account of whether energy is flowing — `Charging`,
-        /// `SuspendedEV`, `Idle`, and the rest of `ChargingStateEnumType`.
-        ///
-        /// The one fact a meter reading cannot supply, and it decides money: a fast charger
-        /// may add an occupancy fee for the time a vehicle is connected and *not* charging
-        /// (AFIR Art. 5(4)), so a period on the wrong side of this flag is billed at the
-        /// wrong rate. A register sitting at `0.000` kWh is a taper if the station says
-        /// `Charging` and an occupancy if it says `SuspendedEV`, and no amount of metering
-        /// data settles which.
-        ///
-        /// `None` in 1.6, which has no such field and says it through `StatusNotification` —
-        /// a [`StatusChanged`](Self::StatusChanged) event here — instead.
-        charging_state: Option<String>,
-        /// The event's position in the transaction; 1.6 has none.
-        seq_no: Option<i32>,
-        /// The token that authorized the transaction, on the event that reports it: a
-        /// transaction that starts when the cable is plugged in is authorized later. `None` for
-        /// the token that stopped charging, which may be another one of the same group.
-        id_token: Option<String>,
-        /// The energy register.
-        meter: Option<EnergyReading>,
-        /// Every signed meter value the event carried, in the order they arrived.
-        signed: Vec<SignedReading>,
-        /// Every sampled value the event carried. See [`telemetry`](super::telemetry).
-        measurements: Measurements,
-        /// Whether the station was offline when it happened.
-        offline: bool,
-        /// When it happened.
-        timestamp: DateTime,
-    },
-    /// A transaction finished.
-    TransactionEnded {
-        /// The transaction id.
-        transaction_id: String,
-        /// The EVSE the transaction was at. 1.6 has no EVSEs, and its `StopTransaction` names
-        /// no connector either, so both are `None` there — the EVSE is the one the
-        /// [`TransactionStarted`](Self::TransactionStarted) event reported.
-        evse_id: Option<i32>,
-        /// The connector, when the version or the message names one.
-        connector_id: Option<i32>,
-        /// The station's last account of whether energy was flowing. See
-        /// [`TransactionUpdated::charging_state`](Self::TransactionUpdated::charging_state).
-        charging_state: Option<String>,
-        /// The event's position in the transaction; 1.6 has none.
-        seq_no: Option<i32>,
-        /// Why it stopped.
-        stopped_reason: Option<String>,
-        /// Whether the station was offline when it happened; 1.6 does not say, so `false`.
-        offline: bool,
-        /// The energy register at the end.
-        meter_stop: Option<EnergyReading>,
-        /// Every signed meter value the event carried, in the order they arrived.
-        ///
-        /// In 1.6 this is where a whole transaction's signed records turn up at once: the
-        /// begin record has no message of its own, so both travel in
-        /// `StopTransaction.transactionData`.
-        signed: Vec<SignedReading>,
-        /// Every sampled value the event carried. See [`telemetry`](super::telemetry).
-        measurements: Measurements,
-        /// When it ended.
-        timestamp: DateTime,
-    },
+    /// A transaction started, changed or ended.
+    Transaction(TransactionReport),
     /// Metering samples arrived outside a transaction event.
     MeterValues {
         /// The EVSE. 1.6 has no EVSEs; see
@@ -204,17 +112,130 @@ pub enum DomainEvent {
 }
 
 impl DomainEvent {
+    /// The transaction report, when this is one.
+    #[must_use]
+    pub const fn transaction(&self) -> Option<&TransactionReport> {
+        match self {
+            Self::Transaction(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// Whether energy is flowing, wherever the version says it: on the transaction in 2.x, in
+    /// the connector's status in 1.6. `None` means this message does not say, so the last state
+    /// still holds.
+    #[must_use]
+    pub const fn charging_state(&self) -> Option<&ChargingState> {
+        match self {
+            Self::Transaction(report) => report.charging_state.as_ref(),
+            Self::StatusChanged { charging_state, .. } => charging_state.as_ref(),
+            _ => None,
+        }
+    }
+
     /// The sampled values this event carried; empty for an event that carries none.
     #[must_use]
     pub fn measurements(&self) -> &Measurements {
         static NONE: Measurements = Measurements(Vec::new());
         match self {
-            Self::TransactionStarted { measurements, .. }
-            | Self::TransactionUpdated { measurements, .. }
-            | Self::TransactionEnded { measurements, .. }
-            | Self::MeterValues { measurements, .. } => measurements,
+            Self::Transaction(report) => &report.measurements,
+            Self::MeterValues { measurements, .. } => measurements,
             _ => &NONE,
         }
+    }
+}
+
+/// What one message says about one transaction.
+///
+/// Its start, its updates and its end have the same fields; [`kind`](Self::kind) tells them
+/// apart. A 2.x station sends most optional fields only once or when they change, so `None`
+/// means *not in this message*, not *unknown*.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct TransactionReport {
+    /// Whether the transaction started, changed or ended.
+    pub kind: EventKind,
+    /// The transaction id. Absent only from a 1.6 start: 1.6 assigns it in the *response*, see
+    /// [`to_ledger_event_with_id`].
+    pub transaction_id: Option<String>,
+    /// The EVSE the transaction is at. 1.6 has no EVSEs; see
+    /// [`connector_id`](Self::connector_id).
+    pub evse_id: Option<i32>,
+    /// The connector. Always set on a 1.6 start, and never on a 1.6 stop, which names none.
+    pub connector_id: Option<i32>,
+    /// Whether energy is flowing and, if not, which side holds it back.
+    ///
+    /// The one fact a meter reading cannot supply, and it decides money: a fast charger may add
+    /// an occupancy fee for the time a vehicle is connected and *not* charging
+    /// (AFIR Art. 5(4)). A register standing still is a taper if the station says `Charging`
+    /// and an occupancy if it says `SuspendedEV`.
+    ///
+    /// Sent when it changes, so keep the last one. `None` in 1.6, which says it through
+    /// `StatusNotification`; [`DomainEvent::charging_state`] reads both.
+    pub charging_state: Option<ChargingState>,
+    /// The message's position in the transaction; 1.6 has none.
+    pub seq_no: Option<i32>,
+    /// The token that authorized the transaction, on the message that reports it: an update
+    /// when the cable came first. Never the token that stopped it, which may be another one of
+    /// the same group.
+    pub id_token: Option<IdToken>,
+    /// Whether the station was offline when it happened; 1.6 does not say, so `false`.
+    pub offline: bool,
+    /// The energy register: the opening reading on a start, the closing one on an end, the
+    /// latest otherwise.
+    pub energy: Option<EnergyReading>,
+    /// Every signed meter value the message carried, in the order they arrived.
+    ///
+    /// In 1.6 a whole transaction's signed records turn up at once, in
+    /// `StopTransaction.transactionData`: the start has nowhere to carry one.
+    pub signed: Vec<SignedReading>,
+    /// Every sampled value the message carried — current, power, voltage per phase — with the
+    /// specification's defaults applied. See [`telemetry`](super::telemetry).
+    pub measurements: Measurements,
+    /// Why it stopped. A 2.x station may leave it out when the reason is `Local`.
+    pub stopped_reason: Option<String>,
+    /// When it happened.
+    pub timestamp: DateTime,
+}
+
+impl TransactionReport {
+    /// A report that says nothing beyond its kind and time; set the fields it needs.
+    #[must_use]
+    pub fn new(kind: EventKind, timestamp: DateTime) -> Self {
+        Self {
+            kind,
+            transaction_id: None,
+            evse_id: None,
+            connector_id: None,
+            charging_state: None,
+            seq_no: None,
+            id_token: None,
+            offline: false,
+            energy: None,
+            signed: Vec::new(),
+            measurements: Measurements::default(),
+            stopped_reason: None,
+            timestamp,
+        }
+    }
+}
+
+ocpp_enum! {
+    /// Whether energy is flowing between station and vehicle (`ChargingStateEnumType`).
+    ///
+    /// An occupancy fee turns on the difference between the two suspended states: `SuspendedEV`
+    /// is the vehicle's doing, `SuspendedEVSE` the operator's.
+    ChargingState {
+        /// The vehicle is connected; charging has not been authorized or has not begun.
+        EVConnected = "EVConnected",
+        /// The contactor is closed and energy flows.
+        Charging = "Charging",
+        /// The station offers energy and the vehicle takes none.
+        SuspendedEV = "SuspendedEV",
+        /// The station offers no energy, for example under a charging profile.
+        SuspendedEVSE = "SuspendedEVSE",
+        /// No vehicle is connected.
+        Idle = "Idle",
     }
 }
 
@@ -248,8 +269,8 @@ impl Observed {
 /// Something a station sent that the version-neutral view could not carry.
 ///
 /// The model is [deliberately lossy](self), and most of what it drops is detail a CSMS does
-/// not need. These are the drops that are *not* like that: each is a station saying something
-/// malformed about a value that decides money, and each otherwise fails silently — a station
+/// not need. These are different: each is a station saying something malformed, or leaving out
+/// something required, about a value that decides money, and each otherwise fails silently — a station
 /// that claims to send signed meter data and sends something unparseable looks, through the
 /// funnel alone, exactly like one sending none.
 ///
@@ -313,6 +334,10 @@ pub enum WarningKind {
     /// A sampled value that is not an energy register arrived in a unit the kit does not know.
     /// It is still carried, in that unit and unconverted — never assumed to be W or A.
     UnknownUnit,
+    /// A 2.x station reported a change of the charging state — its trigger is `CablePluggedIn`
+    /// or `ChargingStateChanged` — without the state, which E01.FR.18 and E02.FR.13 require.
+    /// Whether the time from here on is charging or occupancy cannot be told.
+    MissingChargingState,
 }
 
 impl WarningKind {
@@ -326,6 +351,7 @@ impl WarningKind {
             WarningKind::UnrepresentableReading => "unrepresentable reading",
             WarningKind::UnattributableReading => "unattributable reading",
             WarningKind::UnknownUnit => "unknown unit",
+            WarningKind::MissingChargingState => "missing charging state",
         }
     }
 }
@@ -689,10 +715,10 @@ fn unit_exponent(unit: Option<&str>) -> Option<i32> {
 #[cfg(feature = "v1_6")]
 mod v16_conversion {
     use super::{
-        DomainEvent, EnergyReading, Measurements, Observed, Prefer, Sample, energy_from_samples,
-        measurements_from_samples, signed_from_samples,
+        ChargingState, DomainEvent, EnergyReading, EventKind, Observed, Prefer, Sample,
+        TransactionReport, energy_from_samples, measurements_from_samples, signed_from_samples,
     };
-    use crate::types::Decimal;
+    use crate::types::{Decimal, IdToken};
     use crate::v1_6;
     use crate::version::Version;
     use alloc::string::ToString;
@@ -756,57 +782,49 @@ mod v16_conversion {
                 evse_id: None,
                 connector_id: Some(status.connector_id),
                 status: status.status.as_str().to_string(),
+                // The three statuses §7.7 defines in the words of the 2.x charging states. The
+                // others are outside a transaction or say nothing about its energy.
+                charging_state: match status.status {
+                    v1_6::ChargePointStatus::Charging => Some(ChargingState::Charging),
+                    v1_6::ChargePointStatus::SuspendedEV => Some(ChargingState::SuspendedEV),
+                    v1_6::ChargePointStatus::SuspendedEVSE => Some(ChargingState::SuspendedEVSE),
+                    _ => None,
+                },
                 error_code: Some(status.error_code.as_str().to_string()),
                 timestamp: status.timestamp,
             },
             v1_6::CsRequest::Authorize(authorize) => DomainEvent::AuthorizeRequested {
-                id_token: authorize.id_tag.clone(),
-                id_token_type: None,
+                id_token: IdToken::tag(authorize.id_tag.clone()),
             },
-            v1_6::CsRequest::StartTransaction(start) => DomainEvent::TransactionStarted {
-                // 1.6 assigns the transaction id in StartTransaction.conf, not here.
-                transaction_id: None,
-                // 1.6 has connectors, not EVSEs, and says so rather than reporting one as
-                // the other: a CSMS addressing a 2.x-shaped inventory would otherwise aim at
-                // the wrong outlet.
-                evse_id: None,
-                connector_id: Some(start.connector_id),
-                seq_no: None,
-                id_token: Some(start.id_tag.clone()),
-                offline: false,
-                // 1.6 states meterStart and meterStop as whole Wh, so they are exact as they
-                // stand — there is no resolution claim to lose.
-                meter_start: Some(EnergyReading {
-                    wh: Decimal::from(start.meter_start),
-                    context: Some(v1_6::ReadingContext::TransactionBegin.as_str().to_string()),
-                    signed: None,
-                }),
-                // 1.6 gives StartTransaction nowhere to put a signed record; the begin one
-                // travels with the stop message instead.
-                signed: Vec::new(),
-                measurements: Measurements::default(),
-                timestamp: start.timestamp,
-            },
-            v1_6::CsRequest::StopTransaction(stop) => DomainEvent::TransactionEnded {
-                transaction_id: stop.transaction_id.to_string(),
-                // `StopTransaction` names neither; the EVSE is the one the start reported.
-                evse_id: None,
-                connector_id: None,
-                // 1.6 has no chargingState. It says the same thing through
-                // `StatusNotification`, which arrives as its own event.
-                charging_state: None,
-                seq_no: None,
+            v1_6::CsRequest::StartTransaction(start) => {
+                DomainEvent::Transaction(TransactionReport {
+                    // 1.6 has connectors, not EVSEs, and says so rather than reporting one as
+                    // the other: a CSMS addressing a 2.x-shaped inventory would otherwise aim
+                    // at the wrong outlet.
+                    connector_id: Some(start.connector_id),
+                    id_token: Some(IdToken::tag(start.id_tag.clone())),
+                    // 1.6 states meterStart and meterStop as whole Wh, so they are exact as
+                    // they stand — there is no resolution claim to lose.
+                    energy: Some(EnergyReading {
+                        wh: Decimal::from(start.meter_start),
+                        context: Some("Transaction.Begin".to_string()),
+                        signed: None,
+                    }),
+                    ..TransactionReport::new(EventKind::Started, start.timestamp)
+                })
+            }
+            v1_6::CsRequest::StopTransaction(stop) => DomainEvent::Transaction(TransactionReport {
+                transaction_id: Some(stop.transaction_id.to_string()),
                 stopped_reason: stop
                     .reason
                     .as_ref()
                     .map(|reason| reason.as_str().to_string()),
-                offline: false,
                 // `meterStop` is the meter's own register, which in the OCA's example
                 // message is its *lifetime* total while the signed record beside it reports
                 // the session. They are not the same quantity; see `crate::metering`.
-                meter_stop: Some(EnergyReading {
+                energy: Some(EnergyReading {
                     wh: Decimal::from(stop.meter_stop),
-                    context: Some(v1_6::ReadingContext::TransactionEnd.as_str().to_string()),
+                    context: Some("Transaction.End".to_string()),
                     signed: None,
                 }),
                 signed: signed_from_samples(samples(transaction_data(stop)), &mut warnings),
@@ -814,8 +832,8 @@ mod v16_conversion {
                     samples(transaction_data(stop)),
                     &mut warnings,
                 ),
-                timestamp: stop.timestamp,
-            },
+                ..TransactionReport::new(EventKind::Ended, stop.timestamp)
+            }),
             v1_6::CsRequest::MeterValues(values) => DomainEvent::MeterValues {
                 evse_id: None,
                 connector_id: Some(values.connector_id),
@@ -860,9 +878,11 @@ macro_rules! observe_2x {
     ($module:ident, $version:expr, $wrapper:ident, $name:ident) => {
         mod $wrapper {
             use super::{
-                DomainEvent, Observed, Prefer, Sample, Warning, energy_from_samples,
-                measurements_from_samples, signed_from_samples,
+                ChargingState, DomainEvent, EventKind, Observed, Prefer, Sample, TransactionReport,
+                Warning, WarningKind, energy_from_samples, measurements_from_samples,
+                signed_from_samples,
             };
+            use crate::types::IdToken;
             use crate::version::Version;
             use alloc::vec::Vec;
 
@@ -897,6 +917,10 @@ macro_rules! observe_2x {
                 })
             }
 
+            fn id_token(token: &crate::$module::IdToken) -> IdToken {
+                IdToken::new(token.id_token.clone(), token.r#type.as_str())
+            }
+
             /// Maps a station-originated request onto the common model.
             #[must_use]
             #[allow(clippy::too_many_lines)]
@@ -917,104 +941,74 @@ macro_rules! observe_2x {
                         evse_id: Some(status.evse_id),
                         connector_id: Some(status.connector_id),
                         status: status.connector_status.as_str().to_string(),
+                        charging_state: None,
                         error_code: None,
                         timestamp: Some(status.timestamp),
                     },
                     v::CsRequest::Authorize(authorize) => DomainEvent::AuthorizeRequested {
-                        id_token: authorize.id_token.id_token.clone(),
-                        id_token_type: Some(authorize.id_token.r#type.as_str().to_string()),
+                        id_token: id_token(&authorize.id_token),
                     },
                     v::CsRequest::TransactionEvent(event) => {
                         let entries: &[v::MeterValue] =
                             event.meter_value.as_deref().unwrap_or_default();
-                        let evse_id = event.evse.as_ref().map(|evse| evse.id);
-                        let connector_id = event.evse.as_ref().and_then(|evse| evse.connector_id);
-                        let charging_state = event
-                            .transaction_info
-                            .charging_state
-                            .as_ref()
-                            .map(|state| state.as_str().to_string());
+                        let info = &event.transaction_info;
                         // Which reading an event means depends on which end of the transaction it
                         // is: an `Ended` event carrying both a periodic sample and the closing
                         // one must bill the closing one.
-                        let energy = |prefer, context, warnings: &mut Vec<Warning>| {
-                            energy_from_samples(samples(entries), prefer, Some(context), warnings)
+                        let (kind, prefer, context) = match event.event_type {
+                            v::TransactionEventEnum::Started => {
+                                (EventKind::Started, Prefer::First, Some("Transaction.Begin"))
+                            }
+                            v::TransactionEventEnum::Ended => {
+                                (EventKind::Ended, Prefer::Last, Some("Transaction.End"))
+                            }
+                            _ => (EventKind::Updated, Prefer::Last, None),
                         };
-                        match event.event_type {
-                            v::TransactionEventEnum::Started => DomainEvent::TransactionStarted {
-                                transaction_id: Some(event.transaction_info.transaction_id.clone()),
-                                evse_id,
-                                connector_id,
-                                seq_no: Some(event.seq_no),
-                                id_token: event
-                                    .id_token
-                                    .as_ref()
-                                    .map(|token| token.id_token.clone()),
-                                offline: event.offline.unwrap_or(false),
-                                meter_start: energy(
-                                    Prefer::First,
-                                    v::ReadingContext::TransactionBegin.as_str(),
-                                    &mut warnings,
-                                ),
-                                signed: signed_from_samples(samples(entries), &mut warnings),
-                                measurements: measurements_from_samples(
-                                    samples(entries),
-                                    &mut warnings,
-                                ),
-                                timestamp: event.timestamp,
-                            },
-                            v::TransactionEventEnum::Ended => DomainEvent::TransactionEnded {
-                                transaction_id: event.transaction_info.transaction_id.clone(),
-                                evse_id,
-                                connector_id,
-                                charging_state,
-                                seq_no: Some(event.seq_no),
-                                stopped_reason: event
-                                    .transaction_info
-                                    .stopped_reason
-                                    .as_ref()
-                                    .map(|reason| reason.as_str().to_string()),
-                                offline: event.offline.unwrap_or(false),
-                                meter_stop: energy(
-                                    Prefer::Last,
-                                    v::ReadingContext::TransactionEnd.as_str(),
-                                    &mut warnings,
-                                ),
-                                signed: signed_from_samples(samples(entries), &mut warnings),
-                                measurements: measurements_from_samples(
-                                    samples(entries),
-                                    &mut warnings,
-                                ),
-                                timestamp: event.timestamp,
-                            },
-                            _ => DomainEvent::TransactionUpdated {
-                                transaction_id: event.transaction_info.transaction_id.clone(),
-                                evse_id,
-                                connector_id,
-                                charging_state,
-                                seq_no: Some(event.seq_no),
-                                id_token: event
-                                    .id_token
-                                    .as_ref()
-                                    .filter(|_| {
-                                        event.trigger_reason != v::TriggerReason::StopAuthorized
-                                    })
-                                    .map(|token| token.id_token.clone()),
-                                meter: energy_from_samples(
-                                    samples(entries),
-                                    Prefer::Last,
-                                    None,
-                                    &mut warnings,
-                                ),
-                                signed: signed_from_samples(samples(entries), &mut warnings),
-                                measurements: measurements_from_samples(
-                                    samples(entries),
-                                    &mut warnings,
-                                ),
-                                offline: event.offline.unwrap_or(false),
-                                timestamp: event.timestamp,
-                            },
+                        let trigger = &event.trigger_reason;
+                        // Any other message may leave the state out: it is unchanged, or there is
+                        // no cable yet and so no state.
+                        if info.charging_state.is_none()
+                            && matches!(
+                                trigger,
+                                v::TriggerReason::CablePluggedIn
+                                    | v::TriggerReason::ChargingStateChanged
+                            )
+                        {
+                            warnings.push(Warning::new(
+                                WarningKind::MissingChargingState,
+                                trigger.as_str(),
+                            ));
                         }
+                        let stopping = kind == EventKind::Ended
+                            || *trigger == v::TriggerReason::StopAuthorized;
+                        DomainEvent::Transaction(TransactionReport {
+                            transaction_id: Some(info.transaction_id.clone()),
+                            evse_id: event.evse.as_ref().map(|evse| evse.id),
+                            connector_id: event.evse.as_ref().and_then(|evse| evse.connector_id),
+                            charging_state: info
+                                .charging_state
+                                .as_ref()
+                                .map(|state| ChargingState::from_wire(state.as_str())),
+                            seq_no: Some(event.seq_no),
+                            id_token: event.id_token.as_ref().filter(|_| !stopping).map(id_token),
+                            offline: event.offline.unwrap_or(false),
+                            energy: energy_from_samples(
+                                samples(entries),
+                                prefer,
+                                context,
+                                &mut warnings,
+                            ),
+                            signed: signed_from_samples(samples(entries), &mut warnings),
+                            measurements: measurements_from_samples(
+                                samples(entries),
+                                &mut warnings,
+                            ),
+                            stopped_reason: info
+                                .stopped_reason
+                                .as_ref()
+                                .map(|reason| reason.as_str().to_string()),
+                            ..TransactionReport::new(kind, event.timestamp)
+                        })
                     }
                     v::CsRequest::MeterValues(values) => {
                         DomainEvent::MeterValues {
@@ -1102,156 +1096,58 @@ pub fn to_ledger_event_with_id(
     to_ledger_event_inner(identity, observed, Some(transaction_id))
 }
 
-/// The pieces of a domain event a ledger entry is built from, whichever variant carried them.
-struct LedgerParts<'a> {
-    transaction_id: String,
-    evse_id: Option<i32>,
-    connector_id: Option<i32>,
-    seq_no: Option<i32>,
-    kind: super::ledger::EventKind,
-    timestamp: DateTime,
-    reading: &'a Option<EnergyReading>,
-    signed: &'a [SignedReading],
-}
-
-/// Destructures whichever variant a transaction's events arrive as.
-///
-/// Four shapes reach the ledger and they differ only in where each piece sits, which is the
-/// whole reason this model exists — a version-specific CSMS would write this match four
-/// times, once per version and once more for 1.6's `MeterValues`.
-#[allow(clippy::too_many_lines)]
-fn ledger_parts<'a>(event: &'a DomainEvent, assigned: Option<&str>) -> Option<LedgerParts<'a>> {
-    use super::ledger::EventKind;
-    let parts = match event {
-        DomainEvent::TransactionStarted {
-            transaction_id,
-            evse_id,
-            connector_id,
-            seq_no,
-            meter_start,
-            signed,
-            timestamp,
-            ..
-        } => LedgerParts {
-            transaction_id: transaction_id
-                .clone()
-                .or_else(|| assigned.map(alloc::string::ToString::to_string))?,
-            evse_id: *evse_id,
-            connector_id: *connector_id,
-            seq_no: *seq_no,
-            kind: EventKind::Started,
-            timestamp: *timestamp,
-            reading: meter_start,
-            signed,
-        },
-        DomainEvent::TransactionUpdated {
-            transaction_id,
-            evse_id,
-            connector_id,
-            seq_no,
-            meter,
-            signed,
-            timestamp,
-            ..
-        } => LedgerParts {
-            transaction_id: transaction_id.clone(),
-            evse_id: *evse_id,
-            connector_id: *connector_id,
-            seq_no: *seq_no,
-            kind: EventKind::Updated,
-            timestamp: *timestamp,
-            reading: meter,
-            signed,
-        },
-        DomainEvent::TransactionEnded {
-            transaction_id,
-            evse_id,
-            connector_id,
-            seq_no,
-            meter_stop,
-            signed,
-            timestamp,
-            ..
-        } => LedgerParts {
-            transaction_id: transaction_id.clone(),
-            evse_id: *evse_id,
-            connector_id: *connector_id,
-            seq_no: *seq_no,
-            kind: EventKind::Ended,
-            timestamp: *timestamp,
-            reading: meter_stop,
-            signed,
-        },
-        // 1.6 reports mid-transaction readings as `MeterValues` with a `transactionId`
-        // rather than as a transaction event — it has no such message. Folding it in here is
-        // what makes `StartTransaction` / `MeterValues` / `StopTransaction` one shape, which
-        // is the whole claim the ledger makes about 1.6. A 2.x `MeterValues` names no
-        // transaction and stays out, as it should: it is not part of one.
-        DomainEvent::MeterValues {
-            transaction_id: Some(transaction_id),
-            evse_id,
-            connector_id,
-            energy,
-            signed,
-            timestamp: Some(timestamp),
-            ..
-        } => LedgerParts {
-            transaction_id: transaction_id.clone(),
-            evse_id: *evse_id,
-            connector_id: *connector_id,
-            seq_no: None,
-            kind: EventKind::Updated,
-            timestamp: *timestamp,
-            reading: energy,
-            signed,
-        },
-        _ => return None,
-    };
-    Some(parts)
-}
-
 fn to_ledger_event_inner(
     identity: &crate::types::Identity,
     observed: &Observed,
     assigned: Option<&str>,
 ) -> Option<super::ledger::TransactionEvent> {
     use super::ledger::TransactionEvent;
-    let parts = ledger_parts(&observed.event, assigned)?;
 
-    let mut event = TransactionEvent::new(
-        identity.clone(),
-        parts.transaction_id,
-        parts.seq_no.unwrap_or(0),
-        parts.kind,
-        parts.timestamp,
-    );
-    event.evse_id = parts.evse_id;
-    event.connector_id = parts.connector_id;
-    event.signed.extend_from_slice(parts.signed);
-    if let Some(reading) = parts.reading {
-        event.meter_wh = Some(reading.wh);
-    }
     match &observed.event {
-        DomainEvent::TransactionStarted {
-            id_token, offline, ..
+        DomainEvent::Transaction(report) => {
+            let id = report.transaction_id.as_deref().or(assigned)?;
+            Some(TransactionEvent {
+                evse_id: report.evse_id,
+                connector_id: report.connector_id,
+                offline: report.offline,
+                meter_wh: report.energy.as_ref().map(|reading| reading.wh),
+                signed: report.signed.clone(),
+                id_token: report.id_token.clone(),
+                stopped_reason: report.stopped_reason.clone(),
+                ..TransactionEvent::new(
+                    identity.clone(),
+                    id,
+                    report.seq_no.unwrap_or(0),
+                    report.kind,
+                    report.timestamp,
+                )
+            })
         }
-        | DomainEvent::TransactionUpdated {
-            id_token, offline, ..
-        } => {
-            event.id_token.clone_from(id_token);
-            event.offline = *offline;
-        }
-        DomainEvent::TransactionEnded {
-            stopped_reason,
-            offline,
+        // 1.6 reports mid-transaction readings as `MeterValues` with a `transactionId`: it has
+        // no other message for them. A 2.x `MeterValues` names no transaction and stays out.
+        DomainEvent::MeterValues {
+            transaction_id: Some(id),
+            evse_id,
+            connector_id,
+            energy,
+            signed,
+            timestamp: Some(timestamp),
             ..
-        } => {
-            event.stopped_reason.clone_from(stopped_reason);
-            event.offline = *offline;
-        }
-        _ => {}
+        } => Some(TransactionEvent {
+            evse_id: *evse_id,
+            connector_id: *connector_id,
+            meter_wh: energy.as_ref().map(|reading| reading.wh),
+            signed: signed.clone(),
+            ..TransactionEvent::new(
+                identity.clone(),
+                id.as_str(),
+                0,
+                EventKind::Updated,
+                *timestamp,
+            )
+        }),
+        _ => None,
     }
-    Some(event)
 }
 
 /// Every action that maps to something other than [`DomainEvent::Other`].
@@ -1272,7 +1168,7 @@ pub const COVERED_ACTIONS: &[&str] = &[
     "TransactionEvent",
 ];
 
-#[cfg(all(test, feature = "v1_6", feature = "v2_1"))]
+#[cfg(all(test, feature = "v1_6", feature = "v2_0_1", feature = "v2_1"))]
 mod tests {
     use super::*;
     use crate::decimal;
@@ -1420,10 +1316,8 @@ mod tests {
         )]);
 
         let observed = observe_v21(&v2_1::CsRequest::TransactionEvent(request));
-        let DomainEvent::TransactionEnded { meter_stop, .. } = &observed.event else {
-            panic!("{:?}", observed.event)
-        };
-        let reading = meter_stop.as_ref().expect("a closing reading");
+        let report = observed.event.transaction().unwrap();
+        let reading = report.energy.as_ref().expect("a closing reading");
         assert_eq!(reading.wh.to_string(), "7300.250");
         assert_eq!(reading.context.as_deref(), Some("Transaction.End"));
     }
@@ -1659,18 +1553,10 @@ mod tests {
         .with_evse(v2_1::EVSE::new(2).with_connector_id(1));
 
         let observed = observe_v21(&v2_1::CsRequest::TransactionEvent(request));
-        let DomainEvent::TransactionUpdated {
-            charging_state,
-            evse_id,
-            connector_id,
-            ..
-        } = &observed.event
-        else {
-            panic!("{:?}", observed.event)
-        };
-        assert_eq!(charging_state.as_deref(), Some("SuspendedEV"));
-        assert_eq!(*evse_id, Some(2));
-        assert_eq!(*connector_id, Some(1));
+        let report = observed.event.transaction().unwrap();
+        assert_eq!(report.charging_state, Some(ChargingState::SuspendedEV));
+        assert_eq!(report.evse_id, Some(2));
+        assert_eq!(report.connector_id, Some(1));
 
         // 1.6 has connectors and no EVSEs, and reports that rather than passing one off as
         // the other — a CSMS addressing a 2.x inventory would aim at the wrong outlet.
@@ -1682,16 +1568,10 @@ mod tests {
                 DateTime::parse("2024-01-01T00:00:00Z").unwrap(),
             ),
         ));
-        let DomainEvent::TransactionStarted {
-            evse_id,
-            connector_id,
-            ..
-        } = &start.event
-        else {
-            panic!("{:?}", start.event)
-        };
-        assert_eq!(*evse_id, None);
-        assert_eq!(*connector_id, Some(2));
+        let report = start.event.transaction().unwrap();
+        assert_eq!(report.evse_id, None);
+        assert_eq!(report.connector_id, Some(2));
+        assert_eq!(report.charging_state, None);
 
         // …and the point reaches the ledger, from whichever message named it.
         let identity = crate::types::Identity::new("CS-0001").unwrap();
@@ -1880,11 +1760,9 @@ mod tests {
             v2_1::TriggerReason::EVCommunicationLost,
             samples,
         )));
-        let DomainEvent::TransactionEnded { meter_stop, .. } = observed.event else {
-            panic!("{:?}", observed.event)
-        };
+        let energy = observed.event.transaction().unwrap().energy.as_ref();
         (
-            meter_stop.map(|reading| reading.wh),
+            energy.map(|reading| reading.wh),
             observed.warnings.iter().map(|w| w.kind).collect(),
         )
     }
@@ -1951,9 +1829,139 @@ mod tests {
         for event in [&started, &updated, &stopping, &ended] {
             assert!(event.offline, "{event:?}");
         }
-        assert_eq!(started.id_token.as_deref(), Some("CARD-1"));
-        assert_eq!(updated.id_token.as_deref(), Some("CARD-1"));
+        let card = Some(IdToken::new("CARD-1", "ISO14443"));
+        assert_eq!(started.id_token, card);
+        assert_eq!(updated.id_token, card);
+        assert_ne!(started.id_token, Some(IdToken::new("CARD-1", "Local")));
         // Maybe another card of the group: not the one the transaction is billed to.
         assert_eq!(stopping.id_token, None);
+        assert_eq!(ended.id_token, None);
+        // …and the type is still there in what the CSMS bills from.
+        let mut ledger = super::super::ledger::Ledger::new();
+        let _ = ledger.ingest(&started);
+        let record = ledger.transaction(&identity, "tx-1").unwrap();
+        assert_eq!(record.id_token, card);
+    }
+
+    /// One JSON message as both 2.x versions read it.
+    fn both(json: &serde_json::Value) -> [Observed; 2] {
+        let event = |text: &str| -> [Observed; 2] {
+            [
+                super::observe_v201(&crate::v2_0_1::CsRequest::TransactionEvent(
+                    serde_json::from_str(text).unwrap(),
+                )),
+                observe_v21(&v2_1::CsRequest::TransactionEvent(
+                    serde_json::from_str(text).unwrap(),
+                )),
+            ]
+        };
+        event(&json.to_string())
+    }
+
+    fn message(kind: &str, trigger: &str, state: Option<&str>) -> serde_json::Value {
+        let mut json = serde_json::json!({
+            "eventType": kind,
+            "timestamp": "2026-12-31T10:00:00Z",
+            "triggerReason": trigger,
+            "seqNo": 4,
+            "offline": true,
+            "transactionInfo": { "transactionId": "tx-1" },
+            "evse": { "id": 2, "connectorId": 1 },
+            "meterValue": [{ "timestamp": "2026-12-31T10:00:00Z",
+                "sampledValue": [{ "value": 1500, "signedMeterValue": {
+                    "signedMeterData": "T0NNRnw=", "signingMethod": "",
+                    "encodingMethod": "OCMF", "publicKey": "" } }] }]
+        });
+        if let Some(state) = state {
+            json["transactionInfo"]["chargingState"] = state.into();
+        }
+        json
+    }
+
+    /// SR-001. A fact is on the start, the update and the end alike; the start's charging state
+    /// is the one nothing sends again.
+    #[test]
+    fn every_kind_of_event_reports_the_same_facts() {
+        for (kind, expected) in [
+            ("Started", EventKind::Started),
+            ("Updated", EventKind::Updated),
+            ("Ended", EventKind::Ended),
+        ] {
+            for state in ChargingState::VARIANTS {
+                for observed in both(&message(kind, "CablePluggedIn", Some(state))) {
+                    assert!(observed.warnings.is_empty(), "{:?}", observed.warnings);
+                    assert_eq!(observed.event.charging_state().unwrap().as_str(), *state);
+                    let report = observed.event.transaction().unwrap();
+                    assert!(report.charging_state.as_ref().unwrap().is_known());
+                    assert_eq!(report.kind, expected);
+                    assert_eq!(report.transaction_id.as_deref(), Some("tx-1"));
+                    assert_eq!((report.evse_id, report.connector_id), (Some(2), Some(1)));
+                    assert_eq!(report.seq_no, Some(4));
+                    assert!(report.offline);
+                    assert_eq!(report.energy.as_ref().unwrap().wh, decimal!(1500));
+                    assert_eq!(report.signed.len(), 1);
+                    assert_eq!(report.measurements.len(), 1);
+                }
+            }
+        }
+        for observed in both(&message("Started", "CablePluggedIn", Some("Dreaming"))) {
+            assert_eq!(
+                observed.event.charging_state(),
+                Some(&ChargingState::UnknownValue("Dreaming".into()))
+            );
+        }
+    }
+
+    /// 1.6 says it on the connector, in the same words (§7.7).
+    #[test]
+    fn a_16_status_answers_the_charging_state_when_it_is_one() {
+        for status in v1_6::ChargePointStatus::VARIANTS {
+            let observed = observe_v16(&v1_6::CsRequest::StatusNotification(
+                v1_6::StatusNotificationRequest::new(
+                    1,
+                    v1_6::ChargePointErrorCode::NoError,
+                    v1_6::ChargePointStatus::from_wire(status),
+                ),
+            ));
+            let expected = match *status {
+                "Charging" => Some(ChargingState::Charging),
+                "SuspendedEV" => Some(ChargingState::SuspendedEV),
+                "SuspendedEVSE" => Some(ChargingState::SuspendedEVSE),
+                _ => None,
+            };
+            assert_eq!(
+                observed.event.charging_state(),
+                expected.as_ref(),
+                "{status}"
+            );
+            assert_eq!(observed.warnings, []);
+        }
+    }
+
+    /// SR-002. Only a trigger that reports a change of state makes a missing one a defect: a
+    /// transaction may start before there is a cable, and an update repeats nothing.
+    #[test]
+    fn a_change_of_state_without_the_state_is_reported() {
+        for kind in ["Started", "Updated", "Ended"] {
+            for trigger in v2_1::TriggerReason::VARIANTS {
+                let request: v2_1::TransactionEventRequest =
+                    serde_json::from_value(message(kind, trigger, None)).unwrap();
+                let observed = observe_v21(&v2_1::CsRequest::TransactionEvent(request));
+                let expected = matches!(*trigger, "CablePluggedIn" | "ChargingStateChanged");
+                let warned = observed
+                    .warnings
+                    .iter()
+                    .filter(|w| w.kind == WarningKind::MissingChargingState && w.detail == *trigger)
+                    .count();
+                assert_eq!(warned, usize::from(expected), "{kind} {trigger}");
+                assert_eq!(observed.warnings.len(), warned);
+            }
+        }
+        for observed in both(&message("Started", "CablePluggedIn", None)) {
+            assert_eq!(
+                observed.warnings[0].to_string(),
+                "missing charging state: CablePluggedIn"
+            );
+        }
     }
 }

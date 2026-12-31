@@ -1,6 +1,6 @@
 +++
 title = "The sans-I/O engine"
-description = "A pure OCPP state machine: the one-outstanding-CALL rule, message timeouts, transaction retries, the durable offline queue and the boot state machine — with time as an input."
+description = "A pure OCPP state machine in Rust: one outstanding CALL, message timeouts, transaction retries, a durable offline queue and the boot sequence."
 weight = 40
 +++
 

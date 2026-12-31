@@ -31,7 +31,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt;
 
-use super::name;
+use crate::name;
 use crate::types::Decimal;
 
 /// Which attribute of a variable is meant.

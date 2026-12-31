@@ -1,6 +1,6 @@
 +++
 title = "Testing and conformance"
-description = "How ocpp-kit is tested: schema-generated round trips, simulated-time rule tests, properties and fuzzing — and the testkit for testing your own station or CSMS."
+description = "Test an OCPP station or CSMS with mock peers, a simulated EV and seeded valid or hostile messages, and see how ocpp-kit itself is tested."
 weight = 120
 +++
 
@@ -78,11 +78,9 @@ station-originated actions.
 ## The WebSocket layer — against a reference implementation
 
 `tests/websocket_interop.rs` puts every frame past `tokio-tungstenite`, an independent and
-widely used implementation, in both directions: it serves our client, we serve its client, and
-a message it fragments we reassemble. Compression is checked on the wire, not merely
-configured — a raw socket verifies the `Sec-WebSocket-Extensions` response, sends a frame with
-`RSV1` set, and checks the answer comes back compressed. `tokio-tungstenite` is a
-**dev-dependency**: the reference, never the runtime.
+widely used implementation, in both directions, fragmented messages included. Compression is
+checked on the wire: a raw socket verifies the `Sec-WebSocket-Extensions` response, sends a frame
+with `RSV1` set, and checks the answer comes back compressed.
 
 ## End to end — real sockets
 
@@ -135,7 +133,7 @@ $ cargo xtask coverage --profile all
 Certification profiles (OCPP 2.0.1 Part 5)
 
                                              actions   requirements
-  [x] Core                                     34/34         59/640
+  [x] Core                                     34/34         61/640
   [x] Advanced Security                          3/3         23/149
   [x] Local Authorization List Management        3/3           9/30
   [x] Smart Charging                             8/8          25/78
@@ -313,8 +311,8 @@ with `Sim`, a transcript is a handful of statements in a `#[test]`.
 ## Platforms and generated code
 
 CI builds the crate with `--no-default-features` for `thumbv7em-none-eabihf`, and for
-`wasm32-unknown-unknown`. `cargo xtask ci` runs the commands of `.github/workflows/ci.yml` locally;
-`--all` includes the steps needing `cargo-hack`, `zola`, `cargo-fuzz` and the cross targets.
+`wasm32-unknown-unknown`. `cargo xtask ci` runs the commands of `.github/workflows/ci.yml` locally
+and names each one it skips because a tool or target is not installed.
 
 `cargo xtask codegen --check` regenerates from the schemas and fails if the committed output
 differs.

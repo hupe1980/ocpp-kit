@@ -387,6 +387,33 @@ mod tests {
         assert_eq!(record.energy().unwrap().unverified_wh(), decimal!(1100.0));
     }
 
+    /// SR-003. Tokens of different types are different tokens after a restart too, and a journal
+    /// that holds one without its type is refused rather than read as something else.
+    #[test]
+    fn a_token_keeps_its_type_in_the_journal() {
+        let token = crate::types::IdToken::new("CARD-1", "ISO14443");
+        let event = session()[0].clone().with_id_token(token.clone());
+        let mut ledger = DurableLedger::open(MemLedgerStore::new()).unwrap();
+        let _ = ledger.ingest(&event).unwrap();
+        let (_, journal) = ledger.into_store().load().unwrap();
+        let text = serde_json::to_string(&journal[0]).unwrap();
+        let mut ledger = DurableLedger::open(MemLedgerStore::new()).unwrap();
+        let JournalEntry::Ingest { event } = serde_json::from_str(&text).unwrap() else {
+            panic!("{text}")
+        };
+        let _ = ledger.ingest(&event).unwrap();
+        let record = ledger.ledger().transaction(&station(), "tx-1").unwrap();
+        assert_eq!(record.id_token, Some(token));
+
+        let untyped = text.replace(r#"{"value":"CARD-1","kind":"ISO14443"}"#, r#""CARD-1""#);
+        assert_ne!(untyped, text);
+        assert!(serde_json::from_str::<JournalEntry>(&untyped).is_err());
+        // Named without a type, as 1.6 has none, it is read.
+        let tag = text.replace(r#","kind":"ISO14443""#, "");
+        assert_ne!(tag, text);
+        assert!(serde_json::from_str::<JournalEntry>(&tag).is_ok());
+    }
+
     #[test]
     fn a_duplicate_is_not_journaled() {
         let mut ledger = DurableLedger::open(MemLedgerStore::new()).unwrap();

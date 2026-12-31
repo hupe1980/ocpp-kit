@@ -4,7 +4,7 @@
 {% block og_title %}ocpp-kit — OCPP 1.6, 2.0.1 and 2.1 for Rust{% endblock %}
 {% block twitter_title %}ocpp-kit — OCPP 1.6, 2.0.1 and 2.1 for Rust{% endblock %}
 
-{% block structured_data %}{"@context":"https://schema.org","@graph":[{"@type":"SoftwareSourceCode","name":"ocpp-kit","description":"{{ config.description }}","url":"{{ config.base_url }}/","codeRepository":"{{ config.extra.repo }}","sameAs":["{{ config.extra.crate }}","{{ config.extra.api }}"],"programmingLanguage":{"@type":"ComputerLanguage","name":"Rust"},"license":["https://spdx.org/licenses/MIT.html","https://spdx.org/licenses/Apache-2.0.html"],"author":{"@type":"Person","name":"{{ config.extra.author }}"},"keywords":"OCPP, OCPP 2.1, OCPP 2.0.1, OCPP 1.6J, EV charging, CSMS, charging station, local controller, V2X, Rust, WebSocket"},{"@type":"FAQPage","mainEntity":[{% set data = load_data(path="data/faq.toml") %}{% for item in data.faq %}{"@type":"Question","name":{{ item.question | json_encode | safe }},"acceptedAnswer":{"@type":"Answer","text":{{ item.answer | json_encode | safe }}}}{% if not loop.last %},{% endif %}{% endfor %}]}]}{% endblock %}
+{% block structured_data %}{"@context":"https://schema.org","@graph":[{"@type":"SoftwareSourceCode","name":"ocpp-kit","description":{{ config.description | json_encode | safe }},"url":"{{ config.base_url }}/","codeRepository":"{{ config.extra.repo }}","sameAs":["{{ config.extra.crate }}","{{ config.extra.api }}"],"programmingLanguage":{"@type":"ComputerLanguage","name":"Rust"},"license":["https://spdx.org/licenses/MIT.html","https://spdx.org/licenses/Apache-2.0.html"],"author":{"@type":"Person","name":"{{ config.extra.author }}"},"keywords":"OCPP, OCPP 2.1, OCPP 2.0.1, OCPP 1.6J, EV charging, CSMS, charging station, local controller, V2X, Rust, WebSocket"},{"@type":"FAQPage","mainEntity":[{% set data = load_data(path="data/faq.toml") %}{% for item in data.faq %}{"@type":"Question","name":{{ item.question | json_encode | safe }},"acceptedAnswer":{"@type":"Answer","text":{{ item.answer | json_encode | safe }}}}{% if not loop.last %},{% endif %}{% endfor %}]}]}{% endblock %}
 
 {% block content %}
 <section class="hero">
@@ -56,7 +56,7 @@
     <article class="card">
       <h3>Domain blocks</h3>
       <p>Device model, transaction rules, local authorization, an idempotent CSMS ledger,
-      per-phase telemetry, smart charging from plan to wire, V2X and DER control. Components, not
+      one event model for all three versions, smart charging from plan to wire, V2X and DER control. Components, not
       a framework.</p>
       <a href="{{ get_url(path='@/docs/domain.md') }}">Layer 4 →</a>
     </article>

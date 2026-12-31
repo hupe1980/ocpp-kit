@@ -1,6 +1,6 @@
 +++
 title = "Domain building blocks"
-description = "OCPP building blocks in Rust: device model, transaction rules, local authorization, smart charging, V2X and DER control, an idempotent CSMS ledger and telemetry."
+description = "OCPP building blocks in Rust: device model, transactions, authorization, smart charging, V2X, a CSMS ledger, and one event model for OCPP 1.6, 2.0.1 and 2.1."
 weight = 70
 +++
 
@@ -200,10 +200,10 @@ without its own `cacheExpiryDateTime` expires that long after the CSMS last answ
 
 ```rust
 use ocpp_kit::station::authorization::{
-    AuthorizationPolicy, AuthorizationStatus, Authorizer, Decision, IdToken, IdTokenInfo,
-    LocalSource, UpdateType,
+    AuthorizationPolicy, AuthorizationStatus, Authorizer, Decision, IdTokenInfo, LocalSource,
+    UpdateType,
 };
-use ocpp_kit::types::DateTime;
+use ocpp_kit::types::{DateTime, IdToken};
 
 let now = DateTime::parse("2024-06-01T12:00:00Z").unwrap();
 let blocked = IdToken::new("BLOCKED", "ISO14443");
@@ -581,9 +581,9 @@ arrive in `StopTransaction.transactionData`.
 
 ### Surviving a restart
 
-A restart is exactly when a station's retries arrive — it timed out because the CSMS went
-away — and an in-memory ledger has forgotten the first copy. `DurableLedger` journals every
-input to a `LedgerStore` *before* applying it, and rebuilds by replay:
+Stations retry when a CSMS restarts, and an in-memory ledger has forgotten the first copy.
+`DurableLedger` journals every input to a `LedgerStore` *before* applying it, and rebuilds by
+replay:
 
 ```rust
 use ocpp_kit::csms::ledger::{EventKind, Ingested, TransactionEvent};
@@ -614,7 +614,7 @@ over the session, and a scalar would be the wrong shape for it.
 
 ### Version-agnostic events
 
-A CSMS that supports three versions does not want three copies of its business logic.
+One event model for OCPP 1.6, 2.0.1 and 2.1, so a CSMS writes its business logic once.
 
 ```rust,no_run
 use ocpp_kit::csms::events::{DomainEvent, observe_v16, observe_v21};
@@ -628,25 +628,37 @@ let b = observe_v21(modern);
 # }
 ```
 
-The model is **deliberately lossy** — it keeps what almost every CSMS needs and drops the rest
-— which is why every conversion also reports which version produced it, so you can reach for
-the typed original whenever the detail matters. `COVERED_ACTIONS` lists what it models.
+The model is **deliberately lossy**: it keeps what almost every CSMS needs. `Observed::version`
+names the version, so you can reach for the typed original when a detail matters, and
+`COVERED_ACTIONS` lists what is modelled.
 
-Each transaction event carries what a CDR needs and a meter reading cannot supply: the
-`charging_state` the station reports, the `evse_id` / `connector_id` the session is at, and whether
-it happened `offline`. The token is on whichever event reports it — an `Updated` one when the cable
-came first — but never the token that only stopped the charging.
+A transaction's start, updates and end are one `TransactionReport`, told apart by `kind`. Beside
+the energy register it carries what a CDR needs and a meter cannot supply: the charging state, the
+`evse_id` / `connector_id`, the token with its type, and whether it happened `offline`.
+
+#### Charging or only occupying the connector?
+
+`charging_state()` answers for every version: 2.x puts the state on the transaction, 1.6 in the
+connector's `StatusNotification`.
 
 ```rust,no_run
-# use ocpp_kit::csms::events::DomainEvent;
-# fn example(event: &DomainEvent) {
-if let DomainEvent::TransactionUpdated { charging_state, evse_id, .. } = event {
-    // A register sitting at 0.000 kWh is a taper if the station says `Charging` and an
-    // occupancy fee if it says `SuspendedEV`. No amount of metering data settles which.
-    let _ = (charging_state.as_deref(), evse_id);
+use ocpp_kit::csms::events::{ChargingState, DomainEvent};
+
+/// Whether the vehicle occupies the point without charging; `None` when the message does not say.
+fn occupying(event: &DomainEvent) -> Option<bool> {
+    Some(match event.charging_state()? {
+        ChargingState::EVConnected | ChargingState::SuspendedEV => true,
+        // `SuspendedEVSE`: the operator holds the energy back, not the driver.
+        ChargingState::Charging | ChargingState::SuspendedEVSE | ChargingState::Idle => false,
+        // A value no version defines: do not guess.
+        _ => return None,
+    })
 }
-# }
 ```
+
+Stations send the EVSE, the token and the charging state once or when they change, so a `None`
+means *not in this message*. A 2.x message that reports a change of state without the state raises
+`WarningKind::MissingChargingState`.
 
 1.6 has connectors and no EVSEs, and the model says so rather than passing one off as the
 other: `StartTransaction.connectorId` fills `connector_id` and leaves `evse_id` empty. A CSMS
@@ -689,28 +701,23 @@ Each per-phase slot holds the latest sample; `measurand::*` names the common mea
 
 ### Into the ledger
 
-`to_ledger_event` is the only bridge, so a CSMS supporting 1.6 and 2.x writes one adapter
-rather than two. Three 1.6 asymmetries live behind it:
+`to_ledger_event` turns an observation of any version into a ledger entry:
 
-* It has no transaction-event message, so a mid-transaction reading arrives as `MeterValues`
-  naming a `transactionId`. That folds into an `Updated` event, which is what makes
-  `StartTransaction` / `MeterValues` / `StopTransaction` genuinely one shape. A 2.x
-  `MeterValues` names no transaction and stays out, because it is not part of one.
-* It hands the transaction id back in `StartTransaction.conf`, so a start event carries none
-  and `to_ledger_event` returns `None`. `to_ledger_event_with_id` takes the id the handler
-  assigned. Skipping it loses the *start register*, and the first periodic `MeterValues`
-  quietly takes its place — billing the session from a reading taken minutes after charging
-  began.
-* Where an event carries several readings, which one it means depends on which end of the
-  transaction it is: an `Ended` event prefers the `Transaction.End` sample and falls back to
-  the last, a `Started` event prefers `Transaction.Begin` and falls back to the first.
+* **1.6 `MeterValues` with a `transactionId`** become an `Updated` event. A 2.x `MeterValues`
+  names no transaction and stays out.
+* **A 1.6 start has no transaction id**: the CSMS assigns it in the answer. Pass it to
+  `to_ledger_event_with_id`. Without it the *start register* is lost, and the session is billed
+  from the first periodic reading, minutes after charging began.
+* **Several readings in one event**: an end takes the `Transaction.End` sample, else the last; a
+  start takes `Transaction.Begin`, else the first.
 
 Only the outlet's register counts, and the reading without a `phase` is the total. A station that
 reports the lines only has them summed, per instant and context, unless one of them is unreadable.
 
 ### Warnings
 
-Most of what the model drops is detail a CSMS does not need. Some of it is not:
+What a station got wrong about a value that decides money, and that would otherwise fail
+silently:
 
 ```rust,no_run
 # use ocpp_kit::csms::events::Observed;
@@ -724,9 +731,9 @@ for warning in &observed.warnings {
 
 `WarningKind` covers unreadable signed data, an unreadable 1.6 reading of any measurand, an
 energy register in a unit that is not an energy unit, energy registers none of which is the
-connector's total, any other measurand in a unit the kit does not know, and a value out of range. A
-warning's `Display` is one line: its detail is whatever the station sent, with control characters
-escaped.
+connector's total, any other measurand in a unit the kit does not know, a value out of range, and
+a change of the charging state reported without the state. A warning's `Display` is one line, with
+the control characters a station sent escaped.
 
 No schema catches them. 1.6 types a sampled value as a plain `string` with no numeric
 constraint, so `"L"` is a *conforming* reading; 2.x puts no bound on

@@ -1,6 +1,6 @@
 +++
 title = "Design decisions"
-description = "Why one crate rather than five, why generated code is committed, why OCPP numbers are exact decimals and rustls only — and what this crate deliberately does not do."
+description = "Why ocpp-kit is one crate with committed generated code, exact decimals and rustls only, and what it deliberately does not do."
 weight = 150
 +++
 

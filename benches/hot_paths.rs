@@ -177,10 +177,31 @@ fn websocket(c: &mut Criterion) {
 #[cfg(not(feature = "tokio"))]
 fn websocket(_: &mut Criterion) {}
 
+/// The version-neutral view a CSMS builds of every message, and its way into the ledger.
+#[cfg(feature = "csms")]
+fn domain(c: &mut Criterion) {
+    use ocpp_kit::csms::events::{observe_v21, to_ledger_event};
+
+    let request: v2_1::TransactionEventRequest = serde_json::from_str(TRANSACTION_EVENT).unwrap();
+    let request = v2_1::CsRequest::TransactionEvent(request);
+    c.bench_function("domain/observe", |b| {
+        b.iter(|| black_box(observe_v21(black_box(&request))));
+    });
+
+    let identity = ocpp_kit::types::Identity::new("CS-0001").unwrap();
+    let observed = observe_v21(&request);
+    c.bench_function("domain/to_ledger_event", |b| {
+        b.iter(|| black_box(to_ledger_event(&identity, black_box(&observed))));
+    });
+}
+
+#[cfg(not(feature = "csms"))]
+fn domain(_: &mut Criterion) {}
+
 #[allow(missing_docs)]
 mod group {
-    use super::{engine, framing, payloads, websocket};
-    criterion::criterion_group!(benches, framing, payloads, engine, websocket);
+    use super::{domain, engine, framing, payloads, websocket};
+    criterion::criterion_group!(benches, framing, payloads, domain, engine, websocket);
 }
 
 use group::benches;

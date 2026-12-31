@@ -1,6 +1,6 @@
 +++
 title = "Talking to real hardware"
-description = "Strict by default, lenient where a fleet needs it: a bounded repair loop for malformed payloads, per-station quirk profiles, and hard bounds on everything that can grow."
+description = "Connect OCPP stations that do not conform: strict by default, with a bounded repair loop, per-station quirk profiles and limits on everything that grows."
 weight = 100
 +++
 

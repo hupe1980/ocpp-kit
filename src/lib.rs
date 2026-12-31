@@ -21,6 +21,7 @@ pub mod engine;
 mod journal;
 pub mod message;
 pub mod metering;
+mod name;
 pub mod rpc;
 pub mod smart_charging;
 pub mod standard;
