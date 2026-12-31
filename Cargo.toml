@@ -11,7 +11,7 @@ repository = "https://github.com/hupe1980/ocpp-kit"
 
 [package]
 name = "ocpp-kit"
-version = "0.15.0"
+version = "0.16.0"
 edition.workspace = true
 rust-version.workspace = true
 description = "Open Charge Point Protocol (OCPP 1.6J, 2.0.1, 2.1) toolkit for Rust: typed messages, OCPP-J framing, a sans-I/O protocol engine, and transports for charging stations, CSMS and local controllers."
@@ -25,6 +25,12 @@ categories = ["network-programming", "api-bindings", "embedded"]
 # The schemas ship because `tests/schema_conformance.rs` reads them: they are what makes the
 # generated types verifiable rather than merely asserted.
 exclude = ["specs/", ".specify/", ".claude/", ".github/", "site/", "fuzz/", "concepts/", "scripts/", "packaging/", "src/transport/testdata/", "tests/data/tls/"]
+
+# docs.rs builds the default features unless told otherwise, and the transport, the station and CSMS
+# blocks and the testkit are not among them.
+[package.metadata.docs.rs]
+features = ["full"]
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 serde = { version = "1.0.219", default-features = false, features = ["alloc", "derive"] }

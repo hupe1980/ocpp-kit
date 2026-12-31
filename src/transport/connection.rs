@@ -374,6 +374,8 @@ impl fmt::Debug for SessionContext {
 }
 
 pub(crate) struct Shared {
+    /// Which session of its CSMS this is, written when it opens. Never on a station.
+    pub session_id: std::sync::OnceLock<super::SessionId>,
     pub identity: Identity,
     pub remote: Option<SocketAddr>,
     pub session: SessionContext,
@@ -461,6 +463,12 @@ impl Ctx {
         self.shared.session.get::<T>()
     }
 
+    /// The session the request arrived on, as [`Handle::session_id`].
+    #[must_use]
+    pub fn session_id(&self) -> Option<super::SessionId> {
+        self.shared.session_id.get().copied()
+    }
+
     /// The negotiated protocol version.
     #[must_use]
     pub fn version(&self) -> Version {
@@ -543,6 +551,29 @@ impl Handle {
     #[must_use]
     pub fn session<T: core::any::Any + Send + Sync>(&self) -> Option<&T> {
         self.shared.session.get::<T>()
+    }
+
+    /// The CSMS session this handle belongs to: the id its
+    /// [`SessionEvent::Opened`](super::SessionEvent::Opened) carried, also after it ended.
+    ///
+    /// Compare it with [`CsmsHandle::session_id`](super::CsmsHandle::session_id) to learn
+    /// whether the station is still on the connection something was sent on. Always `None` on a
+    /// Charging Station, whose handle outlives its connections.
+    ///
+    /// ```no_run
+    /// # use ocpp_kit::{transport::CsmsHandle, types::Identity, v2_1};
+    /// # async fn example(
+    /// #     csms: CsmsHandle, station: Identity, profile: v2_1::SetChargingProfileRequest,
+    /// # ) -> Result<(), Box<dyn std::error::Error>> {
+    /// let session = csms.session(&station).ok_or("offline")?;
+    /// session.call(profile).await?;
+    /// // … later: does the station still have it, or did it reconnect?
+    /// let same = csms.session_id(&station) == session.session_id();
+    /// # Ok(()) }
+    /// ```
+    #[must_use]
+    pub fn session_id(&self) -> Option<super::SessionId> {
+        self.shared.session_id.get().copied()
     }
 
     /// The Charging Station identity this handle talks to.
@@ -1002,7 +1033,7 @@ impl std::error::Error for Ended {
     }
 }
 
-/// Held by a session task: records [`Ended::Stopped`] if the task ends — by abort or panic —
+/// Held by a station's task: records [`Ended::Stopped`] if the task ends — by abort or panic —
 /// without having recorded anything better.
 pub(crate) struct EndGuard(pub Arc<Shared>);
 
@@ -1580,34 +1611,36 @@ impl<S: MessageStore> Driver<S> {
 }
 
 #[cfg(test)]
+pub(crate) fn shared_for_tests(identity: &str) -> Arc<Shared> {
+    let (commands, _) = mpsc::channel(1);
+    let (_, state) = watch::channel(SessionState {
+        connected: false,
+        version: Version::V2_1,
+        boot: BootState::Idle,
+        queued: 0,
+    });
+    Arc::new(Shared {
+        session_id: std::sync::OnceLock::new(),
+        identity: Identity::new(identity).unwrap(),
+        remote: None,
+        session: SessionContext::empty(),
+        decode: DecodeOptions::default(),
+        commands,
+        calls: AtomicU64::new(0),
+        events: broadcast::channel(1).0,
+        state,
+        ended: watch::channel(None).0,
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    fn shared() -> Arc<Shared> {
-        let (commands, _) = mpsc::channel(1);
-        let (_, state) = watch::channel(SessionState {
-            connected: false,
-            version: Version::V2_1,
-            boot: BootState::Idle,
-            queued: 0,
-        });
-        Arc::new(Shared {
-            identity: Identity::new("CS-GUARD").unwrap(),
-            remote: None,
-            session: SessionContext::empty(),
-            decode: DecodeOptions::default(),
-            commands,
-            calls: AtomicU64::new(0),
-            events: broadcast::channel(1).0,
-            state,
-            ended: watch::channel(None).0,
-        })
-    }
 
     #[tokio::test]
     async fn an_aborted_or_panicked_task_still_ends_its_handles() {
         for panics in [false, true] {
-            let shared = shared();
+            let shared = shared_for_tests("CS-GUARD");
             let handle = Handle::new(shared.clone());
             let guard = EndGuard(shared.clone());
             let task = tokio::spawn(async move {
@@ -1629,7 +1662,7 @@ mod tests {
 
     #[test]
     fn the_first_cause_wins() {
-        let shared = shared();
+        let shared = shared_for_tests("CS-GUARD");
         shared.end(Ended::Disconnected(DisconnectReason::Idle(
             Duration::from_secs(5),
         )));

@@ -387,7 +387,7 @@ mod tests {
         assert_eq!(record.energy().unwrap().unverified_wh(), decimal!(1100.0));
     }
 
-    /// SR-003. Tokens of different types are different tokens after a restart too, and a journal
+    /// Tokens of different types are different tokens after a restart too, and a journal
     /// that holds one without its type is refused rather than read as something else.
     #[test]
     fn a_token_keeps_its_type_in_the_journal() {

@@ -21,7 +21,8 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::decode::DecodeOptions;
 use crate::engine::{
-    BootState, CallFailure, CallOptions, Engine, EngineConfig, MemStore, RateLimit, Role,
+    BootState, CallFailure, CallOptions, CloseReason, Engine, EngineConfig, MemStore, RateLimit,
+    Role,
 };
 use crate::message::{Confirmed, NoResponse, Request, Unconfirmed};
 use crate::types::Identity;
@@ -29,8 +30,8 @@ use crate::version::{Subprotocol, Version};
 
 use super::TransportError;
 use super::connection::{
-    BoxFuture, Command, DisconnectReason, Driver, EndGuard, Ended, Escaped, Events, Handle,
-    Handler, Keepalive, SessionContext, SessionState, Shared,
+    BoxFuture, Command, DisconnectReason, Driver, Ended, Escaped, Events, Handle, Handler,
+    Keepalive, SessionContext, SessionState, Shared,
 };
 use super::security::{Credentials, SecurityProfile};
 use super::stream::MaybeTls;
@@ -236,7 +237,7 @@ pub enum SessionEvent {
         /// Whether RFC 7692 `permessage-deflate` was negotiated.
         compressed: bool,
     },
-    /// A station's session ended.
+    /// A station's session ended. Every `Opened` gets exactly one.
     ///
     /// A superseded session closes *after* its successor opened, so compare `session` before
     /// calling the station offline.
@@ -261,7 +262,9 @@ pub enum SessionEvent {
         /// Which station.
         identity: Identity,
     },
-    /// A station reconnected while an older session was still open; the older one was closed.
+    /// A station reconnected while an older session was still open. The successor's `Opened`
+    /// comes next; the older session's `Closed` follows once it has
+    /// [drained](CsmsBuilder::supersede_drain).
     Superseded {
         /// Which station.
         identity: Identity,
@@ -652,7 +655,7 @@ impl CsmsBuilder {
         self
     }
 
-    /// How long a superseded session may take to drain before it is cut.
+    /// How long a superseded session may take to drain before it is cut. Default 5 s.
     #[must_use]
     pub fn supersede_drain(mut self, deadline: Duration) -> Self {
         self.supersede_drain = deadline;
@@ -700,6 +703,10 @@ impl CsmsBuilder {
 }
 
 /// Tells the sessions of a CSMS apart, including two of the same station.
+///
+/// Counted up by each [`Csms`]: a newer session compares greater, and a restart starts over, so
+/// it means nothing outside the process. [`CsmsHandle::session_id`] is a station's current one,
+/// [`Handle::session_id`] the one a handle belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SessionId(u64);
 
@@ -1122,6 +1129,7 @@ impl Csms {
             queued: 0,
         });
         let shared = Arc::new(Shared {
+            session_id: std::sync::OnceLock::new(),
             identity: identity.clone(),
             remote: Some(remote),
             session,
@@ -1161,6 +1169,8 @@ impl Csms {
             } else {
                 let session = SessionId(table.next_id);
                 table.next_id += 1;
+                // Under the lock, so that ids are in the order the sessions opened.
+                let _ = shared.session_id.set(session);
                 if let Some(previous) = table.sessions.remove(&identity) {
                     let _ = self.events.send(SessionEvent::Superseded {
                         identity: identity.clone(),
@@ -1175,14 +1185,11 @@ impl Csms {
                     remote,
                     compressed: socket.codec().is_compressed(),
                 });
-                let task = tokio::spawn(self.clone().drive(
-                    driver,
-                    commands_rx,
-                    socket,
-                    version,
-                    identity.clone(),
-                    session,
-                ));
+                let task =
+                    tokio::spawn(
+                        self.clone()
+                            .drive(driver, commands_rx, socket, version, session),
+                    );
                 table.sessions.insert(
                     identity.clone(),
                     Session {
@@ -1203,9 +1210,10 @@ impl Csms {
     fn drain_superseded(&self, previous: Session) {
         let drain = self.supersede_drain;
         tokio::spawn(async move {
-            // The drain gets its deadline before the task is cut: aborting first kills the
-            // driver loop, so the in-flight answer never reaches the station.
-            let _ = tokio::time::timeout(drain, previous.handle.shutdown(drain)).await;
+            // Bounded by itself. Cutting the task at the same deadline would beat the driver to
+            // it: no close frame, and an answer in flight never reaches the station.
+            previous.handle.shutdown(drain).await;
+            // Only a peer that no longer reads is still here.
             previous.task.abort();
         });
     }
@@ -1217,10 +1225,15 @@ impl Csms {
         mut commands: mpsc::Receiver<Command>,
         socket: WebSocket<MaybeTls>,
         version: Version,
-        identity: Identity,
         session: SessionId,
     ) {
-        let _guard = EndGuard(driver.shared.clone());
+        let mut end = SessionEnd {
+            shared: driver.shared.clone(),
+            router: self.router.clone(),
+            events: self.events.clone(),
+            session,
+            reason: None,
+        };
         let reason = driver
             .run(
                 socket,
@@ -1231,6 +1244,32 @@ impl Csms {
             )
             .await;
         driver.abandon(&CallFailure::Disconnected);
+        end.reason = Some(reason);
+    }
+}
+
+/// Takes a session off the table and reports it `Closed` when dropped — so also when its task is
+/// cut or panics, which would otherwise leave a station listed that is not there.
+struct SessionEnd {
+    shared: Arc<Shared>,
+    router: Arc<Router>,
+    events: broadcast::Sender<SessionEvent>,
+    session: SessionId,
+    /// `None` until the driver has returned.
+    reason: Option<DisconnectReason>,
+}
+
+impl Drop for SessionEnd {
+    fn drop(&mut self) {
+        let reason = self.reason.take().unwrap_or_else(|| {
+            if std::thread::panicking() {
+                DisconnectReason::Transport("the session task panicked".to_owned())
+            } else {
+                // Only `drain_superseded` cuts a session.
+                DisconnectReason::Closed(CloseReason::DrainTimedOut)
+            }
+        });
+        let identity = self.shared.identity.clone();
         {
             // Remove *this* session, not whichever one holds the identity now: a superseded
             // session finishing must not evict the successor that replaced it, which would
@@ -1239,15 +1278,15 @@ impl Csms {
             if table
                 .sessions
                 .get(&identity)
-                .is_some_and(|current| current.id == session)
+                .is_some_and(|current| current.id == self.session)
             {
                 table.sessions.remove(&identity);
             }
         }
-        driver.shared.end(Ended::Disconnected(reason.clone()));
+        self.shared.end(Ended::Disconnected(reason.clone()));
         let _ = self.events.send(SessionEvent::Closed {
             identity,
-            session,
+            session: self.session,
             reason,
         });
     }
@@ -1273,6 +1312,21 @@ impl CsmsHandle {
             .sessions
             .get(identity)
             .map(|session| session.handle.clone())
+    }
+
+    /// The id of the station's current session, if it is connected.
+    ///
+    /// The one its last [`SessionEvent::Opened`] carried, until that session ends. To learn
+    /// whether something was sent on this session, compare it with the
+    /// [`Handle::session_id`] it was sent through: a station can reconnect between a look-up
+    /// here and a [`call`](Self::call).
+    #[must_use]
+    pub fn session_id(&self, identity: &Identity) -> Option<SessionId> {
+        self.router
+            .table()
+            .sessions
+            .get(identity)
+            .map(|session| session.id)
     }
 
     /// Every connected station.
@@ -1387,4 +1441,50 @@ fn lift_to_fleet(
             let _ = fleet.send(lifted);
         }
     });
+}
+
+#[cfg(test)]
+mod session_end {
+    use super::*;
+
+    /// A session whose task panics leaves the table and is reported, instead of staying listed
+    /// as a station that is not there.
+    #[tokio::test]
+    async fn a_panicked_session_is_not_left_behind() {
+        let identity = Identity::new("CS-1").unwrap();
+        let shared = super::super::connection::shared_for_tests("CS-1");
+        let router = Arc::new(Router::default());
+        let (events, mut receiver) = broadcast::channel(4);
+        let session = SessionId(7);
+        router.table().sessions.insert(
+            identity.clone(),
+            Session {
+                id: session,
+                handle: Handle::new(shared.clone()),
+                task: tokio::spawn(async {}),
+            },
+        );
+        let end = SessionEnd {
+            shared: shared.clone(),
+            router: router.clone(),
+            events,
+            session,
+            reason: None,
+        };
+        let task = tokio::spawn(async move {
+            let _end = end;
+            panic!("the session task failed");
+        });
+        assert!(task.await.unwrap_err().is_panic());
+        assert!(router.table().sessions.is_empty());
+        let Ok(SessionEvent::Closed {
+            session, reason, ..
+        }) = receiver.recv().await
+        else {
+            panic!("no Closed event");
+        };
+        assert_eq!(session, SessionId(7));
+        assert!(matches!(reason, DisconnectReason::Transport(_)), "{reason}");
+        assert!(receiver.recv().await.is_err(), "reported once");
+    }
 }

@@ -30,7 +30,7 @@ answer = "Yes. The CSMS and the Local Controller refuse every WebSocket upgrade 
 
 [[faq]]
 question = "How do I test an OCPP implementation with it?"
-answer = "The testkit feature provides MockCsms and MockStation for loopback tests, a simulated Ev and Wallbox on a virtual clock, and a seeded generator of schema-valid and hostile messages. The ocpp CLI validates payloads, generates them and replays captures."
+answer = "The testkit feature provides MockCsms and MockStation for loopback tests, a simulated Ev and Wallbox on a virtual clock with signed meter values, and a seeded generator of schema-valid and hostile messages. The ocpp CLI validates payloads, generates them and replays captures."
 
 [[faq]]
 question = "Can I generate OCPP test messages or fuzz an OCPP implementation?"
@@ -43,3 +43,11 @@ answer = "One Csms listener serves all three and negotiates the version per stat
 [[faq]]
 question = "How do I tell whether an EV is charging or only occupying the connector?"
 answer = "Call DomainEvent::charging_state. EVConnected and SuspendedEV mean the vehicle is connected and not charging; SuspendedEVSE means the station holds the energy back; Charging means energy flows. OCPP 2.0.1 and 2.1 send the state in TransactionEvent, OCPP 1.6 in StatusNotification. ocpp-kit reads both and warns when a station reports a change without the state."
+
+[[faq]]
+question = "How does a CSMS know that a charging station has reconnected?"
+answer = "Every WebSocket connection gets a SessionId. Keep the one you sent a charging profile on, Handle::session_id, and compare it with CsmsHandle::session_id: they differ after a reconnect, and there is none while the station is offline. The event stream reports the same ids as Superseded, Opened and Closed."
+
+[[faq]]
+question = "How do I test V2G billing and signed meter values without hardware?"
+answer = "Plug a bidirectional testkit::Ev into a testkit::Wallbox and pass your signing function to Wallbox::sign_with. The simulated station then sends signed import and export registers at the start, on every quarter hour and at the end of the transaction, in OCPP 1.6, 2.0.1 and 2.1 format, on a virtual clock."

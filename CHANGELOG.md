@@ -4,6 +4,32 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0] — 2026-12-31
+
+Which connection a station is on, and a simulated meter that signs. Nothing breaks.
+
+### Added
+
+- `CsmsHandle::session_id`, `Handle::session_id` and `Ctx::session_id`: the `SessionId` of a
+  station's current connection, of the one a handle sends on, and of the one a request came on.
+- `testkit::Wallbox::sign_with`: a function signs the import and export registers at the start, on
+  the clock and at the end of a transaction, in the form of each version. `clock_every` adds
+  clock-aligned readings (`Sample.Clock`), `meter_start` sets the registers and `id_token` the card.
+
+### Changed
+
+- `testkit::Wallbox` reports the export register of a vehicle that can discharge at the start and the
+  end too. On 1.6 that is `StopTransaction.transactionData`.
+
+### Fixed
+
+- A superseded session whose drain ran out was cut without a `SessionEvent::Closed`, and without a
+  close frame to the station. It is now reported with `DrainTimedOut`.
+- A session whose task panicked stayed listed as connected.
+- docs.rs showed the default features only: `transport`, `station`, `csms` and `testkit` were missing
+  from the API reference.
+- The guide gave the events of a reconnect in the wrong order.
+
 ## [0.15.0] — 2026-12-31
 
 One report for a transaction's start, updates and end, with the charging state on all of them.
@@ -791,6 +817,7 @@ property tests over the engine, the ledger and the composite-schedule calculatio
 interop against an independent implementation; end-to-end tests over real sockets; four
 `cargo fuzz` targets; and `thumbv7em-none-eabihf` (`no_std`) and `wasm32` builds in CI.
 
+[0.16.0]: https://github.com/hupe1980/ocpp-kit/releases/tag/v0.16.0
 [0.15.0]: https://github.com/hupe1980/ocpp-kit/releases/tag/v0.15.0
 [0.14.0]: https://github.com/hupe1980/ocpp-kit/releases/tag/v0.14.0
 [0.13.0]: https://github.com/hupe1980/ocpp-kit/releases/tag/v0.13.0

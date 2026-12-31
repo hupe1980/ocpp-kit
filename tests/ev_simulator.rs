@@ -13,10 +13,11 @@ use ocpp_kit::csms::events::{DomainEvent, observe_v16, observe_v21, observe_v201
 use ocpp_kit::csms::ledger::EventKind;
 use ocpp_kit::csms::telemetry::{Total, measurand};
 use ocpp_kit::decode::DecodeOptions;
+use ocpp_kit::metering::SignedMeterValue;
 use ocpp_kit::rpc::ErrorCode;
 use ocpp_kit::smart_charging::{EvNeeds, Supply};
-use ocpp_kit::testkit::{Ev, EvState, Outgoing, PhaseSwitching, Wallbox};
-use ocpp_kit::types::{DateTime, Decimal};
+use ocpp_kit::testkit::{Ev, EvState, MeterReading, Outgoing, PhaseSwitching, Wallbox};
+use ocpp_kit::types::{DateTime, Decimal, IdToken};
 use ocpp_kit::{RawValue, Version, v1_6, v2_0_1, v2_1};
 use serde_json::Value;
 
@@ -637,4 +638,225 @@ fn v2x_profiles_are_set_and_cleared_by_the_rules_for_every_profile() {
         verdict(&mut wallbox, "ClearChargingProfile", clear).0,
         "Unknown"
     );
+}
+
+/// Every energy register one message reports, as `(context, import, export, signed)`: plain
+/// values, and the record beside them.
+fn readings(out: &Outgoing) -> Vec<(String, String, Option<String>, Option<String>)> {
+    let body: Value = serde_json::from_str(&out.payload).unwrap();
+    let groups = body
+        .get("meterValue")
+        .or_else(|| body.get("transactionData"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut found = Vec::new();
+    for group in groups {
+        let samples = group["sampledValue"].as_array().unwrap();
+        let plain = |measurand: &str| {
+            samples
+                .iter()
+                .find(|s| s["measurand"] == measurand && s["format"] != "SignedData")
+                .map(|s| s["value"].to_string().replace('"', ""))
+        };
+        let signed = samples.iter().find_map(|s| {
+            let record = match s["format"].as_str() {
+                Some("SignedData") => serde_json::from_str(s["value"].as_str().unwrap()).unwrap(),
+                _ => s.get("signedMeterValue")?.clone(),
+            };
+            Some(record["signedMeterData"].as_str().unwrap().to_owned())
+        });
+        found.push((
+            samples[0]["context"].as_str().unwrap().to_owned(),
+            plain("Energy.Active.Import.Register").unwrap(),
+            plain("Energy.Active.Export.Register"),
+            signed,
+        ));
+    }
+    found
+}
+
+fn signs(reading: &MeterReading) -> SignedMeterValue {
+    SignedMeterValue::new(format!(
+        "{} {} {} {} {}",
+        reading.number, reading.at, reading.context, reading.import, reading.export
+    ))
+    .with_encoding_method("TEST")
+    .with_signing_method("ECDSA-secp256r1-SHA256")
+    .with_public_key("KEY")
+}
+
+fn quarter_hours(version: Version) -> Wallbox {
+    Wallbox::new(version, "2026-10-05T08:07:00Z".parse().unwrap())
+        .clock_every(Some(Duration::from_secs(900)))
+        .meter_start(12_345, 678)
+}
+
+/// A session from 08:07 to 08:37, with a car that feeds back.
+fn half_an_hour(wallbox: &mut Wallbox, version: Version) -> Vec<Outgoing> {
+    let car = Ev::builder().soc(50).bidirectional(10_000).build();
+    let mut sent = wallbox.plug_in(car).unwrap();
+    if version == Version::V1_6 {
+        sent.extend(wallbox.answered(
+            "StartTransaction",
+            r#"{"transactionId":42,"idTagInfo":{"status":"Accepted"}}"#,
+        ));
+    }
+    // In pieces that miss the boundary.
+    for _ in 0..4 {
+        sent.extend(wallbox.advance(Duration::from_secs(450)));
+    }
+    sent.extend(wallbox.unplug().unwrap().0);
+    sent
+}
+
+#[test]
+fn a_signing_meter_signs_both_registers_at_the_start_on_the_clock_and_at_the_end() {
+    for version in [Version::V1_6, Version::V2_0_1, Version::V2_1] {
+        let mut wallbox = quarter_hours(version).sign_with(signs);
+        let sent = half_an_hour(&mut wallbox, version);
+        let seq = check_all(version, &sent);
+        assert!(seq.windows(2).all(|pair| pair[1] == pair[0] + 1));
+
+        let mut records = Vec::new();
+        for (context, import, export, signed) in sent.iter().flat_map(readings) {
+            let export = export.expect("the car feeds back");
+            if context == "Sample.Periodic" {
+                assert_eq!(signed, None, "{version}");
+                continue;
+            }
+            // What is signed is what is said beside it.
+            let signed = signed.expect("signed");
+            let number = |text: &str| text.parse::<Decimal>().unwrap();
+            let said = signed.rsplitn(3, ' ').collect::<Vec<_>>();
+            assert_eq!(
+                (number(said[1]), number(said[0])),
+                (number(&import), number(&export)),
+                "{version}: {signed}"
+            );
+            assert!(said[2].ends_with(&context), "{signed}");
+            records.push(signed);
+        }
+        records.sort();
+        let heads: Vec<_> = records
+            .iter()
+            .map(|r| r.split(' ').take(3).collect::<Vec<_>>().join(" "))
+            .collect();
+        assert_eq!(
+            heads,
+            [
+                "1 2026-10-05T08:07:00Z Transaction.Begin",
+                "2 2026-10-05T08:15:00Z Sample.Clock",
+                "3 2026-10-05T08:30:00Z Sample.Clock",
+                "4 2026-10-05T08:37:00Z Transaction.End",
+            ],
+            "{version}"
+        );
+        assert!(records[0].ends_with("12345 678"), "{}", records[0]);
+
+        // The CSMS finds each record, with the context the station gave it.
+        let carried: usize = sent
+            .iter()
+            .map(|out| match received(version, out) {
+                DomainEvent::Transaction(report) => report.signed.len(),
+                DomainEvent::MeterValues { signed, .. } => signed.len(),
+                _ => 0,
+            })
+            .sum();
+        assert_eq!(carried, 4, "{version}");
+        if version != Version::V1_6 {
+            let clock = sent
+                .iter()
+                .filter(|o| o.payload.contains("MeterValueClock"));
+            assert_eq!(clock.count(), 2);
+        }
+    }
+}
+
+#[test]
+fn without_a_signing_meter_a_car_that_feeds_back_still_reports_both_registers_at_both_ends() {
+    for version in [Version::V1_6, Version::V2_0_1, Version::V2_1] {
+        let mut wallbox = quarter_hours(version);
+        let sent = half_an_hour(&mut wallbox, version);
+        check_all(version, &sent);
+        let all: Vec<_> = sent.iter().flat_map(readings).collect();
+        for end in ["Transaction.Begin", "Transaction.End"] {
+            let (_, _, export, signed) = all.iter().find(|r| r.0 == end).unwrap();
+            let export: Decimal = export.as_deref().unwrap().parse().unwrap();
+            assert_eq!(export, d(678), "{version}");
+            assert_eq!(*signed, None);
+        }
+    }
+}
+
+/// The readings are taken at the unplug, not when the id arrives.
+#[test]
+fn a_held_1_6_stop_keeps_the_signed_readings_of_its_session() {
+    let mut wallbox = quarter_hours(Version::V1_6).sign_with(signs);
+    wallbox.plug_in(Ev::default()).unwrap();
+    wallbox.advance(Duration::from_secs(60));
+    let (unplugged, _) = wallbox.unplug().unwrap();
+    assert!(!actions(&unplugged).contains(&"StopTransaction"));
+    wallbox.advance(Duration::from_secs(3600));
+    let sent = wallbox.answered(
+        "StartTransaction",
+        r#"{"transactionId":7,"idTagInfo":{"status":"Accepted"}}"#,
+    );
+    let records: Vec<_> = readings(&sent[0]).into_iter().filter_map(|r| r.3).collect();
+    assert_eq!(records.len(), 2);
+    assert!(records[0].starts_with("1 2026-10-05T08:07:00Z Transaction.Begin 12345"));
+    assert!(records[1].starts_with("2 2026-10-05T08:08:00Z Transaction.End"));
+}
+
+/// 2.1 §2.8.17: the intervals of a day start at midnight, also when they do not divide it.
+#[test]
+fn clock_aligned_readings_start_over_at_midnight() {
+    let mut wallbox = Wallbox::new(Version::V2_1, "2026-10-05T18:30:00.250Z".parse().unwrap())
+        .sample_every(None)
+        .clock_every(Some(Duration::from_secs(7 * 3600)));
+    wallbox.plug_in(Ev::default()).unwrap();
+    let sent = wallbox.advance(Duration::from_secs(13 * 3600));
+    let at: Vec<_> = sent
+        .iter()
+        .filter(|out| out.payload.contains("MeterValueClock"))
+        .map(|out| {
+            let body: Value = serde_json::from_str(&out.payload).unwrap();
+            body["timestamp"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(
+        at,
+        [
+            "2026-10-05T21:00:00Z",
+            "2026-10-06T00:00:00Z",
+            "2026-10-06T07:00:00Z"
+        ]
+    );
+}
+
+#[test]
+fn a_card_starts_the_transaction() {
+    for (version, kind) in [
+        (Version::V1_6, None),
+        (Version::V2_0_1, Some("ISO14443")),
+        (Version::V2_1, Some("ISO14443")),
+    ] {
+        let card = IdToken::new("04A1B2C3", "ISO14443");
+        let mut wallbox = Wallbox::new(version, start()).id_token(card);
+        let sent = wallbox.plug_in(Ev::default()).unwrap();
+        let event = received(version, &sent[1]);
+        let token = event.transaction().unwrap().id_token.clone().unwrap();
+        assert_eq!((&*token.value, token.kind.as_deref()), ("04A1B2C3", kind));
+    }
+}
+
+#[test]
+#[should_panic(expected = "publicKey")]
+fn a_record_the_version_cannot_carry_stops_the_test() {
+    let mut wallbox = Wallbox::new(Version::V2_0_1, start()).sign_with(|_| {
+        SignedMeterValue::new("record")
+            .with_encoding_method("OCMF")
+            .with_signing_method("ECDSA")
+    });
+    let _ = wallbox.plug_in(Ev::default());
 }

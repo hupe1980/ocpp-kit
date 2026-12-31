@@ -440,6 +440,7 @@ impl<S: MessageStore + Send + 'static> Station<S> {
             queued: 0,
         });
         let shared = Arc::new(Shared {
+            session_id: std::sync::OnceLock::new(),
             // A station has no authenticator to resolve anything about itself.
             session: super::connection::SessionContext::empty(),
             identity: self.connector.identity.clone(),

@@ -81,7 +81,7 @@ $ cargo run --features full --example minimal_csms
 $ cargo run --features full --example minimal_station
 ```
 
-## Working with messages
+## ✉️ Working with messages
 
 - `types::DateTime` reads timestamps with an explicit offset and writes UTC. Use
   `as_unix_nanos` and `from_unix_nanos` to exchange instants with another time library.
@@ -90,7 +90,7 @@ $ cargo run --features full --example minimal_station
   repairs by JSON pointer. [Typed messages](https://hupe1980.github.io/ocpp-kit/docs/messages/) ·
   [Interoperability](https://hupe1980.github.io/ocpp-kit/docs/interop/)
 
-## Protocol differences
+## ↔️ Protocol differences
 
 | | 1.6J | 2.0.1 | 2.1 |
 |---|---|---|---|
@@ -105,7 +105,7 @@ $ cargo run --features full --example minimal_station
 | Charging point | `connectorId`, no EVSEs | `evseId` | same |
 | Signed meter values | serialized into a `SignedData` sample's `value` **string** | `SampledValue.signedMeterValue` | same, with fewer required members |
 
-## Testing a station or CSMS
+## 🔬 Testing a station or CSMS
 
 Use `MockCsms` and `MockStation` for a loopback exchange.
 
@@ -134,7 +134,9 @@ println!("{:?} at {}: {:?}", hostile.mutation.kind, hostile.mutation.pointer, ho
 # let _ = request;
 ```
 
-Use `Wallbox` and `Ev` to drive charging profiles on a simulated clock.
+Use `Wallbox` and `Ev` to drive charging profiles on a simulated clock, with a
+[meter that signs](https://hupe1980.github.io/ocpp-kit/docs/testing/#signed-meter-values-and-v2x-billing)
+both energy directions if you bill by it.
 
 ```rust
 # use std::time::Duration;
@@ -179,7 +181,7 @@ $ ocpp station --url ws://… --identity CS-0001  # a mock charging station
 | `compression` | – | RFC 7692 `permessage-deflate`, which 2.1 requires of a CSMS |
 | `signed-messages` | – | JWS signed messages (Part 4 ch. 7) |
 | `getrandom` | – | Random `MessageId`s and `transactionId`s, which is what Part 4 §4.1.4 and E01.FR.08 need; implied by `tokio` |
-| `testkit` | – | A recorder for the sans-I/O engine, mock peers, a simulated vehicle and wallbox, and a seeded message generator and mutator, for your `[dev-dependencies]` |
+| `testkit` | – | A recorder for the sans-I/O engine, mock peers, a simulated vehicle and wallbox with a signing meter, and a seeded message generator and mutator, for your `[dev-dependencies]` |
 | `jws-es256` | – | A ready-made software ES256 signer and verifier |
 | `station`, `csms` | – | The L4 building blocks |
 | `tracing` | – | `tracing` spans and events in the transport |
